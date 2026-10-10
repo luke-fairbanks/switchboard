@@ -1,0 +1,886 @@
+import AppKit
+import Combine
+import SwiftUI
+
+final class EdgePanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+/// Pointer height on screen as a drag of the whole strip begins, moves and ends.
+enum StripDrag {
+    case began(CGFloat)
+    case moved(CGFloat)
+    case ended(CGFloat)
+}
+
+final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
+    var onRightClick: (() -> Void)?
+    /// Whether a press at this screen point lands on the open strip, so it may start a drag.
+    var canDrag: ((NSPoint) -> Bool)?
+    var onDrag: ((StripDrag) -> Void)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if let onRightClick { onRightClick() } else { super.rightMouseDown(with: event) }
+    }
+
+    /// Press and move to slide the strip along the edge; press and release in place to click as usual.
+    /// Handled here rather than with a SwiftUI gesture because the strip's panel never becomes key.
+    override func mouseDown(with event: NSEvent) {
+        guard let window, let onDrag else { return super.mouseDown(with: event) }
+        // Each event's own position, in screen coordinates. The panel moves during the drag, so this
+        // is converted with the window's frame as it is when the event arrives.
+        func screenPoint(_ e: NSEvent) -> NSPoint { window.convertPoint(toScreen: e.locationInWindow) }
+        let start = screenPoint(event)
+        guard canDrag?(start) == true else { return super.mouseDown(with: event) }
+        var dragging = false
+        var release: NSEvent?
+        window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration,
+                           mode: .eventTracking) { next, stop in
+            guard let next else { return }
+            let point = screenPoint(next)
+            if next.type == .leftMouseUp {
+                release = next
+                if dragging { onDrag(.ended(point.y)) }
+                stop.pointee = true
+                return
+            }
+            if !dragging, hypot(point.x - start.x, point.y - start.y) >= 4 {
+                dragging = true
+                NSCursor.closedHand.push()
+                onDrag(.began(start.y))
+            }
+            if dragging { onDrag(.moved(point.y)) }
+        }
+        if dragging {
+            NSCursor.pop()
+            return
+        }
+        // A click: hand SwiftUI the press with the release queued right behind it.
+        if let release { NSApp.postEvent(release, atStart: true) }
+        super.mouseDown(with: event)
+    }
+}
+
+extension NSScreen {
+    var displayID: CGDirectDisplayID? {
+        (deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
+}
+
+/// Sizes shared by the SwiftUI pill and the panel/hover geometry in the controller.
+enum EdgeMetrics {
+    static let compactWidth: CGFloat = 22
+    static let expandedWidth: CGFloat = 300
+    static let edgeInset: CGFloat = 6
+    static let shadowPad: CGFloat = 28
+    static let compactRow: CGFloat = 20
+    static let expandedRow: CGFloat = 46
+    static let compactPad: CGFloat = 6
+    static let header: CGFloat = 54
+
+    static func compactHeight(_ rows: Int) -> CGFloat { compactPad * 2 + CGFloat(max(rows, 1)) * compactRow }
+    static func expandedHeight(_ rows: Int) -> CGFloat { header + CGFloat(max(rows, 1)) * expandedRow + compactPad }
+
+    static let expand = Animation.spring(response: 0.38, dampingFraction: 0.84)
+}
+
+@MainActor
+final class EdgeToolbarModel: ObservableObject {
+    @Published var expanded = false
+    @Published var onLeft: Bool
+    /// Bumped when something new starts waiting, to draw the eye.
+    @Published var nudge = 0
+    /// Rows that fit on this display; extra agents fold into a "+N more" row.
+    @Published var maxRows = 99
+
+    init(onLeft: Bool) {
+        self.onLeft = onLeft
+    }
+}
+
+/// A pill of status dots on the edge of every display. It sits still until you need it,
+/// opens on hover to show who's waiting and for how long, and opens the Inbox on click.
+@MainActor
+final class EdgeToolbarController {
+    /// One panel per display, so the toolbar is reachable wherever you're working.
+    private final class Strip {
+        let id: CGDirectDisplayID
+        let panel: EdgePanel
+        let model: EdgeToolbarModel
+        var enteredAt: Date?
+        var leftAt: Date?
+
+        init(id: CGDirectDisplayID, panel: EdgePanel, model: EdgeToolbarModel) {
+            self.id = id
+            self.panel = panel
+            self.model = model
+        }
+    }
+
+    private(set) var onLeft = UserDefaults.standard.bool(forKey: "toolbarOnLeft")
+    private(set) var isVisible = false
+    private let store: AgentStore
+    private let onSelect: (String) -> Void
+    private let menu: () -> NSMenu
+    private let openAll: () -> Void
+    /// Vertical offset from the middle of each display, set by dragging the strip's header.
+    private var offsets: [CGDirectDisplayID: CGFloat] = [:]
+    private var drag: (id: CGDirectDisplayID, mouseY: CGFloat, startOffset: CGFloat)?
+    /// The strip stays open while its menu is up, even though the pointer is over the menu.
+    private var menuOpen = false
+    private var strips: [CGDirectDisplayID: Strip] = [:]
+    private var hoverTimer: Timer?
+    private var cancellables = Set<AnyCancellable>()
+    private var rowCount = 0
+    private var waitingCount = 0
+    private var forceExpanded = false
+
+    init(store: AgentStore, onSelect: @escaping (String) -> Void, menu: @escaping () -> NSMenu,
+         openAll: @escaping () -> Void) {
+        self.store = store
+        self.onSelect = onSelect
+        self.menu = menu
+        self.openAll = openAll
+        let saved = UserDefaults.standard.dictionary(forKey: "stripOffsets") as? [String: Double] ?? [:]
+        for (key, value) in saved { if let id = CGDirectDisplayID(key) { offsets[id] = value } }
+
+        store.$agents
+            .receive(on: RunLoop.main)
+            .sink { [weak self] agents in self?.agentsChanged(agents) }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.syncScreens() }
+            .store(in: &cancellables)
+    }
+
+    func show() {
+        UserDefaults.standard.set(false, forKey: "toolbarHidden")
+        isVisible = true
+        syncScreens()
+        // Hover is read from the pointer position, so the panel can ignore clicks while collapsed
+        // and never blocks the windows underneath its transparent area.
+        let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.trackHover() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        hoverTimer?.invalidate()
+        hoverTimer = timer
+    }
+
+    func hide() {
+        UserDefaults.standard.set(true, forKey: "toolbarHidden")
+        isVisible = false
+        hoverTimer?.invalidate()
+        hoverTimer = nil
+        strips.values.forEach { $0.panel.orderOut(nil) }
+    }
+
+    func toggleSide() {
+        onLeft.toggle()
+        UserDefaults.standard.set(onLeft, forKey: "toolbarOnLeft")
+        layoutAll()
+    }
+
+    /// Debug: drag the main display's strip by `dy` points (positive is down), bypassing the mouse.
+    func debugDrag(by dy: CGFloat) {
+        guard let id = NSScreen.screens.first?.displayID else { return }
+        let y = NSEvent.mouseLocation.y
+        dragged(id, .began(y))
+        dragged(id, .moved(y - dy / 2))
+        dragged(id, .ended(y - dy))
+    }
+
+    /// Debug: drives the real press → drag → release path on the main display's strip, using
+    /// pointer warps and events posted to the app's own queue (no Accessibility permission needed).
+    /// With `dy == 0` it's a click on the first row instead. Everything is scheduled with run-loop
+    /// timers, which keep firing inside the drag's tracking loop (main-queue blocks would not).
+    func debugMouse(dy: CGFloat) {
+        func after(_ seconds: TimeInterval, _ block: @escaping () -> Void) {
+            let timer = Timer(timeInterval: seconds, repeats: false) { _ in MainActor.assumeIsolated { block() } }
+            RunLoop.main.add(timer, forMode: .common)
+        }
+        after(0.05) { [self] in
+            guard let id = NSScreen.screens.first?.displayID, let strip = strips[id], let screen = screen(id) else { return }
+            setForceExpanded(true)
+            let pill = pillRect(screen, id: id, left: strip.model.onLeft, expanded: true)
+            let start = NSPoint(x: pill.midX - 40,
+                                y: dy == 0 ? pill.maxY - EdgeMetrics.header - EdgeMetrics.expandedRow / 2 : pill.maxY - 28)
+            let original = NSEvent.mouseLocation
+            let panel = strip.panel
+            let top = NSScreen.screens[0].frame.maxY
+            func warp(_ p: NSPoint) { CGWarpMouseCursorPosition(CGPoint(x: p.x, y: top - p.y)) }
+            func event(_ type: NSEvent.EventType, _ p: NSPoint) -> NSEvent? {
+                NSEvent.mouseEvent(with: type, location: panel.convertPoint(fromScreen: p), modifierFlags: [],
+                                   timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                                   context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)
+            }
+            // A warp takes a moment to land, so each event follows its warp by 20 ms.
+            warp(start)
+            after(0.15) {
+                let steps = 12
+                if dy != 0 {
+                    for i in 1...steps {
+                        let p = NSPoint(x: start.x, y: start.y - dy * CGFloat(i) / CGFloat(steps))
+                        after(0.04 * Double(i)) { warp(p) }
+                        after(0.04 * Double(i) + 0.02) {
+                            if let e = event(.leftMouseDragged, p) { NSApp.postEvent(e, atStart: false) }
+                        }
+                    }
+                }
+                after(0.04 * Double(steps + 1)) {
+                    if let e = event(.leftMouseUp, NSPoint(x: start.x, y: start.y - dy)) { NSApp.postEvent(e, atStart: false) }
+                    after(0.4) {
+                        warp(original)
+                        self.setForceExpanded(false)
+                    }
+                }
+                if let down = event(.leftMouseDown, start) { panel.sendEvent(down) }
+            }
+        }
+    }
+
+    /// Debug: hold every strip open (or release it).
+    func setForceExpanded(_ on: Bool) {
+        forceExpanded = on
+        strips.values.forEach { setExpanded($0, on) }
+    }
+
+    private func agentsChanged(_ agents: [Agent]) {
+        let waiting = agents.filter { $0.state == .needsYou || $0.state == .done }.count
+        if waiting > waitingCount { strips.values.forEach { $0.model.nudge += 1 } }
+        waitingCount = waiting
+        let shown = agents.filter { $0.state != .idle }.count
+        if shown != rowCount {
+            rowCount = shown
+            layoutAll()
+        }
+    }
+
+    // MARK: Screens
+
+    /// Adds a strip for each new display and removes strips for displays that went away.
+    private func syncScreens() {
+        let current = Set(NSScreen.screens.compactMap(\.displayID))
+        for (id, strip) in strips where !current.contains(id) {
+            strip.panel.orderOut(nil)
+            strips.removeValue(forKey: id)
+        }
+        for id in current where strips[id] == nil {
+            strips[id] = makeStrip(id)
+        }
+        layoutAll()
+        if isVisible { strips.values.forEach { $0.panel.orderFrontRegardless() } }
+    }
+
+    private func makeStrip(_ id: CGDirectDisplayID) -> Strip {
+        let model = EdgeToolbarModel(onLeft: onLeft)
+        let panel = EdgePanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                              backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false  // the pill draws its own shadow so it animates with it
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        panel.hidesOnDeactivate = false
+        panel.isMovable = false
+        panel.isReleasedWhenClosed = false
+        panel.ignoresMouseEvents = true
+        let view = EdgeToolbarView(store: store, model: model, onSelect: onSelect,
+                                   onMenu: { [weak self] in self?.showMenu() },
+                                   onMore: openAll)
+        let host = FirstClickHostingView(rootView: view)
+        host.onRightClick = { [weak self] in self?.showMenu() }
+        host.canDrag = { [weak self, weak model] point in
+            guard let self, let model, model.expanded, let screen = self.screen(id) else { return false }
+            return self.pillRect(screen, id: id, left: model.onLeft, expanded: true).contains(point)
+        }
+        host.onDrag = { [weak self] phase in self?.dragged(id, phase) }
+        panel.contentView = host
+        return Strip(id: id, panel: panel, model: model)
+    }
+
+    /// Slides the strip along the edge while it's dragged; the spot is remembered per display.
+    private func dragged(_ id: CGDirectDisplayID, _ phase: StripDrag) {
+        guard let screen = screen(id), let strip = strips[id] else { return }
+        switch phase {
+        case .began(let y):
+            drag = (id, y, centerY(screen, id: id) - screen.visibleFrame.midY)
+        case .moved(let y), .ended(let y):
+            guard let drag, drag.id == id else { return }
+            offsets[id] = drag.startOffset + (y - drag.mouseY)
+            // Store the clamped value so dragging past the end doesn't bank invisible distance.
+            offsets[id] = centerY(screen, id: id) - screen.visibleFrame.midY
+            strip.panel.setFrame(panelFrame(screen, id: id, left: strip.model.onLeft), display: true)
+            if case .ended = phase {
+                self.drag = nil
+                let saved = Dictionary(uniqueKeysWithValues: offsets.map { (String($0.key), Double($0.value)) })
+                UserDefaults.standard.set(saved, forKey: "stripOffsets")
+            }
+        }
+    }
+
+    private func showMenu() {
+        menuOpen = true
+        menu().popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        menuOpen = false
+    }
+
+    private func screen(_ id: CGDirectDisplayID) -> NSScreen? {
+        NSScreen.screens.first { $0.displayID == id }
+    }
+
+    /// The preferred edge, unless another display sits against it; then the outer edge,
+    /// so the strip isn't on the seam the pointer crosses between screens.
+    private func usesLeftEdge(_ screen: NSScreen) -> Bool {
+        let frame = screen.frame
+        let others = NSScreen.screens.filter { $0 != screen }.map(\.frame)
+        func touchesOther(leftEdge: Bool) -> Bool {
+            others.contains { other in
+                let adjacent = leftEdge ? abs(other.maxX - frame.minX) < 1 : abs(other.minX - frame.maxX) < 1
+                return adjacent && other.maxY > frame.minY && other.minY < frame.maxY
+            }
+        }
+        if touchesOther(leftEdge: onLeft) && !touchesOther(leftEdge: !onLeft) { return !onLeft }
+        return onLeft
+    }
+
+    // MARK: Geometry
+
+    private func layoutAll() {
+        for (id, strip) in strips {
+            guard let screen = screen(id) else { continue }
+            let left = usesLeftEdge(screen)
+            if strip.model.onLeft != left { strip.model.onLeft = left }
+            let fit = maxRows(screen)
+            if strip.model.maxRows != fit { strip.model.maxRows = fit }
+            strip.panel.setFrame(panelFrame(screen, id: id, left: left), display: true)
+        }
+    }
+
+    /// How many open rows fit on a display.
+    private func maxRows(_ screen: NSScreen) -> Int {
+        let room = screen.visibleFrame.height - EdgeMetrics.header - EdgeMetrics.compactPad - 24
+        return max(2, Int(room / EdgeMetrics.expandedRow))
+    }
+
+    private func rows(_ screen: NSScreen) -> Int { min(rowCount, maxRows(screen)) }
+
+    /// Middle of the strip: the display's middle plus the dragged offset, kept on screen when open.
+    private func centerY(_ screen: NSScreen, id: CGDirectDisplayID) -> CGFloat {
+        let visible = screen.visibleFrame
+        let half = EdgeMetrics.expandedHeight(rows(screen)) / 2 + 8
+        let wanted = visible.midY + (offsets[id] ?? 0)
+        return min(max(wanted, visible.minY + half), visible.maxY - half)
+    }
+
+    /// The panel is sized for the open state; the pill animates inside it.
+    private func panelFrame(_ screen: NSScreen, id: CGDirectDisplayID, left: Bool) -> NSRect {
+        let visible = screen.visibleFrame
+        let height = EdgeMetrics.expandedHeight(rows(screen)) + EdgeMetrics.shadowPad * 2
+        let width = EdgeMetrics.expandedWidth + EdgeMetrics.edgeInset + EdgeMetrics.shadowPad
+        let x = left ? visible.minX : visible.maxX - width
+        return NSRect(x: x, y: centerY(screen, id: id) - height / 2, width: width, height: height)
+    }
+
+    private func pillRect(_ screen: NSScreen, id: CGDirectDisplayID, left: Bool, expanded: Bool) -> NSRect {
+        let visible = screen.visibleFrame
+        let width = expanded ? EdgeMetrics.expandedWidth : EdgeMetrics.compactWidth
+        let height = expanded ? EdgeMetrics.expandedHeight(rows(screen)) : EdgeMetrics.compactHeight(rows(screen))
+        let x = left ? visible.minX + EdgeMetrics.edgeInset : visible.maxX - EdgeMetrics.edgeInset - width
+        return NSRect(x: x, y: centerY(screen, id: id) - height / 2, width: width, height: height)
+    }
+
+    /// The pill plus the gap to the screen edge, so slamming the pointer into the edge works.
+    private func hoverRect(_ screen: NSScreen, id: CGDirectDisplayID, left: Bool, expanded: Bool) -> NSRect {
+        let pill = pillRect(screen, id: id, left: left, expanded: expanded).insetBy(dx: 0, dy: expanded ? -10 : -4)
+        let slack: CGFloat = expanded ? 12 : 3
+        if left {
+            return NSRect(x: screen.frame.minX, y: pill.minY, width: pill.maxX + slack - screen.frame.minX, height: pill.height)
+        }
+        let minX = pill.minX - slack
+        return NSRect(x: minX, y: pill.minY, width: screen.frame.maxX - minX, height: pill.height)
+    }
+
+    // MARK: Hover
+
+    private func trackHover() {
+        guard !forceExpanded else { return }
+        let mouse = NSEvent.mouseLocation
+        let now = Date()
+        for (id, strip) in strips {
+            guard let screen = screen(id) else { continue }
+            let expanded = strip.model.expanded
+            if hoverRect(screen, id: id, left: strip.model.onLeft, expanded: expanded).contains(mouse) || drag?.id == id {
+                strip.leftAt = nil
+                guard !expanded else { continue }
+                // A short dwell, so sweeping past the edge doesn't pop it open.
+                if let entered = strip.enteredAt {
+                    if now.timeIntervalSince(entered) >= 0.07 { setExpanded(strip, true) }
+                } else {
+                    strip.enteredAt = now
+                }
+            } else {
+                strip.enteredAt = nil
+                guard expanded, !menuOpen else { continue }
+                if let left = strip.leftAt {
+                    if now.timeIntervalSince(left) >= 0.22 { setExpanded(strip, false) }
+                } else {
+                    strip.leftAt = now
+                }
+            }
+        }
+    }
+
+    private func setExpanded(_ strip: Strip, _ expanded: Bool) {
+        strip.enteredAt = nil
+        strip.leftAt = nil
+        strip.panel.ignoresMouseEvents = !expanded
+        strip.model.expanded = expanded
+    }
+}
+
+// MARK: - Views
+
+struct EdgeToolbarView: View {
+    @ObservedObject var store: AgentStore
+    @ObservedObject var model: EdgeToolbarModel
+    let onSelect: (String) -> Void
+    let onMenu: () -> Void
+    let onMore: () -> Void
+    @State private var nudgeOffset: CGFloat = 0
+    @State private var menuHover = false
+
+    private var expanded: Bool { model.expanded }
+    /// Idle agents stay out of the strip; it's for what's waiting on you and what's running.
+    private var agents: [Agent] { store.byPriority.filter { $0.state != .idle } }
+    private var idle: Int { store.agents.count - agents.count }
+    private var needsYou: Int { agents.filter { $0.state == .needsYou }.count }
+    private var finished: Int { agents.filter { $0.state == .done }.count }
+    private var working: Int { agents.filter { $0.state == .working }.count }
+    private var wantsAttention: Bool { needsYou + finished > 0 }
+    /// Agents that fit; when they don't all fit, the last slot becomes "+N more".
+    private var rows: [Agent] { agents.count > model.maxRows ? Array(agents.prefix(model.maxRows - 1)) : agents }
+    private var hidden: Int { agents.count - rows.count }
+
+    private var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: expanded ? 16 : EdgeMetrics.compactWidth / 2, style: .continuous)
+    }
+
+    var body: some View {
+        ZStack(alignment: model.onLeft ? .leading : .trailing) {
+            Color.clear
+            pill
+                .padding(model.onLeft ? .leading : .trailing, EdgeMetrics.edgeInset)
+                .offset(x: nudgeOffset)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .environment(\.colorScheme, .dark)
+        .onChange(of: model.nudge) { _, _ in nudge() }
+    }
+
+    private var pill: some View {
+        TimelineView(.periodic(from: .now, by: 15)) { context in
+            VStack(spacing: 0) {
+                header
+                    .frame(height: expanded ? EdgeMetrics.header : EdgeMetrics.compactPad, alignment: .top)
+                    .clipped()
+                if agents.isEmpty {
+                    EdgeRow(agent: nil, expanded: expanded, onLeft: model.onLeft, divider: false, now: context.date,
+                            placeholder: !store.hooksInstalled.claude ? "Connect hooks in ⋯ to see Claude app chats"
+                                : store.agents.isEmpty ? "Run claude or codex to see it here"
+                                : "Nothing is waiting or running",
+                            action: {}, clear: nil)
+                }
+                ForEach(Array(rows.enumerated()), id: \.element.id) { index, agent in
+                    EdgeRow(agent: agent, expanded: expanded, onLeft: model.onLeft,
+                            divider: index > 0 && !isWaiting(agent) && isWaiting(rows[index - 1]),
+                            now: context.date, placeholder: "",
+                            action: { onSelect(agent.id) },
+                            clear: agent.state == .done ? { store.clear(agent.id) } : nil)
+                }
+                if hidden > 0 {
+                    MoreRow(count: hidden, expanded: expanded, onLeft: model.onLeft, action: onMore)
+                }
+                Color.clear.frame(height: EdgeMetrics.compactPad)
+            }
+            .frame(width: EdgeMetrics.expandedWidth)
+        }
+        // Content is laid out at full width and revealed by the growing pill, so the dots never move.
+        .frame(width: expanded ? EdgeMetrics.expandedWidth : EdgeMetrics.compactWidth,
+               alignment: model.onLeft ? .leading : .trailing)
+        .background(background)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(
+            LinearGradient(colors: [.white.opacity(0.22), .white.opacity(0.06)], startPoint: .top, endPoint: .bottom),
+            lineWidth: 0.75))
+        .shadow(color: .black.opacity(expanded ? 0.45 : 0.28), radius: expanded ? 20 : 7, y: expanded ? 8 : 2)
+        .opacity(expanded || wantsAttention ? 1 : (agents.isEmpty ? 0.45 : 0.62))
+        .animation(EdgeMetrics.expand, value: expanded)
+        .animation(.spring(response: 0.45, dampingFraction: 0.82), value: agents.map(\.id))
+        .animation(.easeInOut(duration: 0.35), value: wantsAttention)
+    }
+
+    private var background: some View {
+        ZStack {
+            Rectangle().fill(.ultraThinMaterial)
+            Rectangle().fill(Color(red: 0.06, green: 0.07, blue: 0.09).opacity(expanded ? 0.62 : 0.5))
+        }
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(headline)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                Text(detail)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: onMenu) {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.white.opacity(menuHover ? 0.9 : 0.5))
+                    .frame(width: 26, height: 26)
+                    .background(Circle().fill(Color.white.opacity(menuHover ? 0.12 : 0)))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .onHover { menuHover = $0 }
+            .animation(.easeOut(duration: 0.12), value: menuHover)
+            .help("Settings")
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, model.onLeft ? 10 : 30)
+        .padding(.top, 12)
+        // Grab handle: the whole open strip can be dragged along the edge.
+        .overlay(alignment: .top) {
+            Capsule()
+                .fill(Color.white.opacity(0.2))
+                .frame(width: 32, height: 4)
+                .padding(.top, 5)
+        }
+        .opacity(expanded ? 1 : 0)
+        .animation(expanded ? .easeOut(duration: 0.22).delay(0.07) : .easeOut(duration: 0.1), value: expanded)
+    }
+
+    private var headline: String {
+        if store.agents.isEmpty { return "No agents yet" }
+        if agents.isEmpty { return "All quiet" }
+        if needsYou > 0 { return needsYou == 1 ? "1 agent needs you" : "\(needsYou) agents need you" }
+        if finished > 0 { return finished == 1 ? "1 agent finished" : "\(finished) agents finished" }
+        return "Nothing needs you"
+    }
+
+    private var detail: String {
+        if store.agents.isEmpty { return "Waiting for your first agent" }
+        var parts: [String] = []
+        if needsYou > 0 && finished > 0 { parts.append("\(finished) finished") }
+        if working > 0 { parts.append("\(working) working") }
+        if idle > 0 { parts.append("\(idle) idle") }
+        return parts.isEmpty ? (agents.count == 1 ? "1 agent" : "\(agents.count) agents") : parts.joined(separator: " · ")
+    }
+
+    private func isWaiting(_ agent: Agent) -> Bool {
+        agent.state == .needsYou || agent.state == .done
+    }
+
+    /// A small hop away from the edge when something new starts waiting.
+    private func nudge() {
+        guard !expanded else { return }
+        let direction: CGFloat = model.onLeft ? 1 : -1
+        withAnimation(.spring(response: 0.16, dampingFraction: 0.6)) { nudgeOffset = 9 * direction }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+            withAnimation(.spring(response: 0.5, dampingFraction: 0.45)) { nudgeOffset = 0 }
+        }
+    }
+}
+
+struct EdgeRow: View {
+    let agent: Agent?
+    let expanded: Bool
+    let onLeft: Bool
+    let divider: Bool
+    let now: Date
+    let placeholder: String
+    let action: () -> Void
+    /// Marks finished work as seen; shown in place of the wait time while hovering.
+    let clear: (() -> Void)?
+    @State private var hovering = false
+    @State private var clearHover = false
+
+    private var state: AgentState { agent?.state ?? .idle }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                if onLeft { dot }
+                text
+                if !onLeft { dot }
+            }
+            .padding(onLeft ? .trailing : .leading, 10)
+            .frame(width: EdgeMetrics.expandedWidth,
+                   height: expanded ? EdgeMetrics.expandedRow : EdgeMetrics.compactRow)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.white.opacity(hovering && expanded && agent != nil ? 0.09 : 0))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+            )
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(Color.white.opacity(0.09))
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 16)
+                    .opacity(divider && expanded ? 1 : 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(agent == nil)
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
+    }
+
+    private var dot: some View {
+        AgentDot(state: state)
+            .frame(width: EdgeMetrics.compactWidth, height: EdgeMetrics.compactRow)
+    }
+
+    private var text: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(agent?.label ?? (placeholder.hasPrefix("Nothing") ? "All quiet" : "No agents yet"))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                HStack(spacing: 5) {
+                    if let host = agent?.hostApp { HostTag(name: host.name) }
+                    Text(subtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+            }
+            .lineLimit(1)
+            Spacer(minLength: 4)
+            if let clear, hovering && expanded {
+                Button(action: clear) {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(clearHover ? .black : state.color)
+                        .frame(width: 22, height: 22)
+                        .background(Circle().fill(state.color.opacity(clearHover ? 1 : 0.18)))
+                }
+                .buttonStyle(.plain)
+                .onHover { clearHover = $0 }
+                .help("Mark as seen")
+                .transition(.scale(scale: 0.6).combined(with: .opacity))
+            } else if let waited {
+                Text(waited)
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(state.color.opacity(0.95))
+                    .transition(.opacity)
+            }
+        }
+        .padding(.horizontal, 6)
+        .opacity(expanded ? 1 : 0)
+        .offset(x: expanded ? 0 : (onLeft ? -14 : 14))
+        .animation(expanded ? .easeOut(duration: 0.24).delay(0.06) : .easeOut(duration: 0.1), value: expanded)
+    }
+
+    private var subtitle: String {
+        guard let agent else { return placeholder }
+        switch agent.state {
+        case .needsYou: return agent.question?.text ?? agent.notice ?? "Waiting for your answer"
+        case .done: return agent.lastMessage.map(Agent.firstLine) ?? "Finished, ready for review"
+        case .working: return agent.activity ?? agent.task ?? "Working…"
+        case .idle: return "Idle"
+        }
+    }
+
+    /// How long it has been waiting on you.
+    private var waited: String? {
+        guard let agent, agent.state == .needsYou || agent.state == .done else { return nil }
+        return shortAgo(agent.lastChange, now: now)
+    }
+}
+
+/// The last slot when more agents are active than fit on the display.
+struct MoreRow: View {
+    let count: Int
+    let expanded: Bool
+    let onLeft: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                if onLeft { badge }
+                Text("\(count) more agent\(count == 1 ? "" : "s")…")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.7))
+                    .padding(.horizontal, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .opacity(expanded ? 1 : 0)
+                if !onLeft { badge }
+            }
+            .padding(onLeft ? .trailing : .leading, 10)
+            .frame(width: EdgeMetrics.expandedWidth,
+                   height: expanded ? EdgeMetrics.expandedRow : EdgeMetrics.compactRow)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.white.opacity(hovering && expanded ? 0.09 : 0))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+
+    private var badge: some View {
+        Text("+\(count)")
+            .font(.system(size: 8.5, weight: .bold).monospacedDigit())
+            .foregroundStyle(.white.opacity(0.6))
+            .frame(width: EdgeMetrics.compactWidth, height: EdgeMetrics.compactRow)
+    }
+}
+
+/// Status dot: amber pulses while an agent needs you, blue spins while it works,
+/// green glows when it's done, and idle is a quiet ring. The loops run as Core Animation
+/// animations in the window server, so a strip full of busy agents costs the app no CPU.
+struct AgentDot: NSViewRepresentable {
+    let state: AgentState
+
+    func makeNSView(context: Context) -> DotView { DotView() }
+
+    func updateNSView(_ view: DotView, context: Context) {
+        view.configure(state: state, dark: context.environment.colorScheme == .dark)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: DotView, context: Context) -> CGSize? {
+        CGSize(width: DotView.side, height: DotView.side)
+    }
+}
+
+final class DotView: NSView {
+    static let side: CGFloat = 18
+    private let halo = CAShapeLayer()
+    private let core = CAShapeLayer()
+    private var shown: (state: AgentState, dark: Bool)?
+
+    override init(frame: NSRect) {
+        super.init(frame: NSRect(x: 0, y: 0, width: Self.side, height: Self.side))
+        wantsLayer = true
+        layer?.addSublayer(halo)
+        layer?.addSublayer(core)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: Self.side, height: Self.side) }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        halo.frame = bounds
+        core.frame = bounds
+        CATransaction.commit()
+        if let shown { draw(shown.state, dark: shown.dark) }
+    }
+
+    /// Animations are dropped when the view leaves a window, so restart them when it comes back.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil, let shown { draw(shown.state, dark: shown.dark) }
+    }
+
+    func configure(state: AgentState, dark: Bool) {
+        guard shown?.state != state || shown?.dark != dark else { return }
+        shown = (state, dark)
+        draw(state, dark: dark)
+    }
+
+    private func circle(_ diameter: CGFloat) -> CGPath {
+        CGPath(ellipseIn: CGRect(x: bounds.midX - diameter / 2, y: bounds.midY - diameter / 2,
+                                 width: diameter, height: diameter), transform: nil)
+    }
+
+    private func draw(_ state: AgentState, dark: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        halo.removeAllAnimations()
+        core.removeAllAnimations()
+        halo.isHidden = false
+        core.isHidden = false
+        core.shadowOpacity = 0
+        halo.transform = CATransform3DIdentity
+        halo.opacity = 1
+        let color = NSColor(state.color).cgColor
+
+        switch state {
+        case .needsYou:
+            core.path = circle(8)
+            core.fillColor = color
+            core.shadowColor = color
+            core.shadowRadius = 4
+            core.shadowOffset = .zero
+            core.shadowOpacity = 0.9
+            halo.path = circle(8)
+            halo.fillColor = color.copy(alpha: 0.5)
+            halo.strokeColor = nil
+            let scale = CABasicAnimation(keyPath: "transform.scale")
+            scale.fromValue = 1
+            scale.toValue = 2.5
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 1
+            fade.toValue = 0
+            let pulse = CAAnimationGroup()
+            pulse.animations = [scale, fade]
+            pulse.duration = 1.5
+            pulse.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            pulse.repeatCount = .infinity
+            halo.add(pulse, forKey: "pulse")
+        case .working:
+            core.path = circle(4.5)
+            core.fillColor = color
+            let r: CGFloat = 6
+            halo.path = CGPath(ellipseIn: CGRect(x: bounds.midX - r, y: bounds.midY - r, width: r * 2, height: r * 2), transform: nil)
+            halo.fillColor = nil
+            halo.strokeColor = color.copy(alpha: 0.9)
+            halo.lineWidth = 1.6
+            halo.lineCap = .round
+            halo.strokeEnd = 0.68
+            let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+            spin.fromValue = 0
+            spin.toValue = -2 * Double.pi
+            spin.duration = 1.2
+            spin.repeatCount = .infinity
+            halo.add(spin, forKey: "spin")
+        case .done:
+            core.path = circle(8)
+            core.fillColor = color
+            core.shadowColor = color
+            core.shadowRadius = 3
+            core.shadowOffset = .zero
+            core.shadowOpacity = 0.7
+            halo.isHidden = true
+        case .idle:
+            core.isHidden = true
+            halo.path = circle(6)
+            halo.fillColor = nil
+            halo.strokeColor = (dark ? NSColor.white : NSColor.black).withAlphaComponent(0.4).cgColor
+            halo.lineWidth = 1.2
+            halo.strokeEnd = 1
+        }
+        CATransaction.commit()
+    }
+}
