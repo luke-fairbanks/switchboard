@@ -41,6 +41,12 @@ enum Tmux {
 
     static var path: String? { Shell.which("tmux") }
 
+    /// tmux's default server socket: $TMUX_TMPDIR (or /tmp)/tmux-<uid>/default.
+    static var serverSocketExists: Bool {
+        let base = Shell.environment["TMUX_TMPDIR"].flatMap { $0.isEmpty ? nil : $0 } ?? "/tmp"
+        return FileManager.default.fileExists(atPath: "\(base)/tmux-\(getuid())/default")
+    }
+
     @discardableResult
     static func run(_ args: [String], timeout: TimeInterval = 5) -> CommandResult {
         guard let tmux = path else { return CommandResult(status: 127, output: "tmux not installed") }
@@ -68,7 +74,8 @@ enum Tmux {
     static func snapshot(including extra: Set<String>) -> PollSnapshot {
         var snap = PollSnapshot()
         snap.tmuxInstalled = path != nil
-        guard snap.tmuxInstalled, let panes = listPanes() else { return snap }
+        // No socket means no tmux server, so there's nothing to list; skip launching tmux every poll.
+        guard snap.tmuxInstalled, serverSocketExists, let panes = listPanes() else { return snap }
         snap.serverRunning = true
         let table = ProcessTable.load()
         for pane in panes {

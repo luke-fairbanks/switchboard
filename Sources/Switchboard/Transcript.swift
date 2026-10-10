@@ -16,6 +16,25 @@ enum Transcript {
         return nil
     }
 
+    /// The chat's title as the Claude app shows it in its sidebar (the log's latest "custom-title"
+    /// entry). The app rewrites it often, so the end of the file is enough.
+    static func title(path: String) -> String? {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? handle.close() }
+        let size = (try? handle.seekToEnd()) ?? 0
+        let window: UInt64 = 512_000
+        try? handle.seek(toOffset: size > window ? size - window : 0)
+        guard let data = try? handle.readToEnd() else { return nil }
+        let marker = Data("\"custom-title\"".utf8)
+        for line in data.split(separator: UInt8(ascii: "\n")).reversed() where line.range(of: marker) != nil {
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                  let title = (obj["customTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !title.isEmpty else { continue }
+            return title
+        }
+        return nil
+    }
+
     /// Finds the newest session log for an agent we only know from tmux.
     static func guess(kind: AgentKind, cwd: String) -> String? {
         switch kind {

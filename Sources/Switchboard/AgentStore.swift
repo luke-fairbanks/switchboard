@@ -50,6 +50,8 @@ final class AgentStore: ObservableObject {
     private var polling = false
     private var pendingWork: DispatchWorkItem?
     private var toastWork: DispatchWorkItem?
+    private var titleCheckedAt: [String: Date] = [:]
+    private var recentEvents: [String] = []
 
     var inbox: [Agent] {
         agents.filter(\.inInbox).sorted { a, b in
@@ -177,6 +179,11 @@ final class AgentStore: ObservableObject {
     // MARK: Hooks
 
     func ingest(_ event: HookEvent) {
+        let stamp = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withTime, .withColonSeparatorInTime])
+        recentEvents.append("\(stamp) \(event.agent) \((event.sessionID ?? event.pane ?? "?").prefix(8)) \(event.name)"
+                            + (event.toolName.map { " \($0)" } ?? "") + (event.notificationType.map { " [\($0)]" } ?? "")
+                            + (event.isHeadless ? " (headless, ignored)" : ""))
+        if recentEvents.count > 120 { recentEvents.removeFirst(recentEvents.count - 120) }
         if event.isHeadless { return }
         let id: String
         if let pane = event.pane {
@@ -208,7 +215,7 @@ final class AgentStore: ObservableObject {
             agent.hookQuestion = nil
             agent.notice = nil
             agent.activity = nil
-            if let prompt = event.prompt.map(Agent.firstLine), !prompt.isEmpty {
+            if let prompt = event.prompt.map(Agent.firstLine), !prompt.isEmpty, !Agent.isInjected(prompt) {
                 agent.task = prompt.count > 90 ? prompt.prefix(88) + "…" : prompt
             }
         case "PreToolUse":
@@ -234,12 +241,13 @@ final class AgentStore: ObservableObject {
             let message = event.message ?? ""
             if type == "permission_prompt" || type == "elicitation_dialog"
                 || message.localizedCaseInsensitiveContains("permission") {
-                agent.notice = message.isEmpty ? "Waiting for permission" : message
+                // Keep a specific ask from PermissionRequest over Claude's generic "needs your permission".
+                if agent.notice == nil { agent.notice = message.isEmpty ? "Waiting for permission" : message }
                 agent.needsYouFromHook = true
                 new = .needsYou
             }
         case "PermissionRequest":
-            agent.notice = "Wants to use \(event.toolName ?? "a tool")"
+            agent.notice = event.permissionAsk
             agent.needsYouFromHook = true
             new = .needsYou
         case "Stop", "agent-turn-complete":
@@ -273,6 +281,36 @@ final class AgentStore: ObservableObject {
         if new != old { setState(id, new, at: Date()) }
         publish()
         if agent.paneID == nil { scheduleSave() }
+        // Titles appear after the first exchange and get renamed, so check again now and then.
+        if agent.title == nil || ["UserPromptSubmit", "Stop"].contains(event.name) { refreshTitle(id) }
+    }
+
+    private func refreshTitle(_ id: String) {
+        guard let path = byID[id]?.transcriptPath,
+              titleCheckedAt[id].map({ Date().timeIntervalSince($0) > 10 }) ?? true else { return }
+        titleCheckedAt[id] = Date()
+        work.async { [weak self] in
+            let title = Transcript.title(path: path)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, let title, var agent = self.byID[id], agent.title != title else { return }
+                    agent.title = title
+                    self.byID[id] = agent
+                    self.publish()
+                    if agent.paneID == nil { self.scheduleSave() }
+                }
+            }
+        }
+    }
+
+    /// Marks every finished agent as seen.
+    func clearAllFinished() {
+        for (id, agent) in byID where agent.state == .done {
+            byID[id]?.state = .idle
+            byID[id]?.lastChange = Date()
+            if agent.paneID == nil { scheduleSave() }
+        }
+        publish()
     }
 
     // MARK: State changes
@@ -516,6 +554,7 @@ final class AgentStore: ObservableObject {
         var sessionID: String?
         var transcriptPath: String?
         var hostApp: HostApp?
+        var title: String?
         var agentPID: Int32?
         var state: AgentState
         var hookQuestion: AgentQuestion?
@@ -539,7 +578,7 @@ final class AgentStore: ObservableObject {
     private func save() {
         let saved = byID.values.filter { $0.paneID == nil }.map {
             Saved(id: $0.id, kind: $0.kind, cwd: $0.cwd, sessionID: $0.sessionID, transcriptPath: $0.transcriptPath,
-                  hostApp: $0.hostApp, agentPID: $0.agentPID, state: $0.state, hookQuestion: $0.hookQuestion,
+                  hostApp: $0.hostApp, title: $0.title, agentPID: $0.agentPID, state: $0.state, hookQuestion: $0.hookQuestion,
                   notice: $0.notice, lastMessage: $0.lastMessage.map { String($0.prefix(4000)) }, task: $0.task,
                   firstSeen: $0.firstSeen, lastChange: $0.lastChange, lastHookAt: $0.lastHookAt)
         }
@@ -561,19 +600,21 @@ final class AgentStore: ObservableObject {
             agent.sessionID = s.sessionID
             agent.transcriptPath = s.transcriptPath
             agent.hostApp = s.hostApp
+            agent.title = s.title
             agent.agentPID = s.agentPID
             agent.state = s.state
             agent.hookQuestion = s.hookQuestion
             agent.needsYouFromHook = s.state == .needsYou
             agent.notice = s.notice
             agent.lastMessage = s.lastMessage
-            agent.task = s.task
+            agent.task = s.task.flatMap { Agent.isInjected($0) ? nil : $0 }
             agent.firstSeen = s.firstSeen
             agent.lastChange = s.lastChange
             agent.lastHookAt = s.lastHookAt
             byID[s.id] = agent
         }
         publish()
+        for id in byID.keys { refreshTitle(id) }
     }
 
     // MARK: Debug
@@ -594,7 +635,8 @@ final class AgentStore: ObservableObject {
             return d
         }
         return (try? JSONSerialization.data(withJSONObject: ["tmuxInstalled": tmuxInstalled, "agents": list,
-                                                             "accessibility": AXIsProcessTrusted()],
+                                                             "accessibility": AXIsProcessTrusted(),
+                                                             "recentEvents": recentEvents],
                                             options: [.prettyPrinted, .sortedKeys])) ?? Data()
     }
 }

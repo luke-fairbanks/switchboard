@@ -47,6 +47,30 @@ struct HookEvent {
         entrypoint = headers["x-entrypoint"].flatMap { $0.isEmpty ? nil : $0 }
     }
 
+    /// What a permission prompt is asking for, e.g. "Wants to run npm test".
+    var permissionAsk: String {
+        let input = toolInput ?? [:]
+        let file = (input["file_path"] as? String ?? input["notebook_path"] as? String).map { ($0 as NSString).lastPathComponent }
+        switch toolName ?? "" {
+        case "Bash", "shell", "exec_command", "local_shell":
+            let cmd = (input["command"] as? String ?? (input["command"] as? [String])?.joined(separator: " ")).map(Agent.firstLine) ?? ""
+            return cmd.isEmpty ? "Wants to run a command" : "Wants to run " + (cmd.count > 44 ? cmd.prefix(42) + "…" : cmd)
+        case "Edit", "MultiEdit", "Write", "NotebookEdit":
+            return "Wants to edit " + (file ?? "a file")
+        case "apply_patch":
+            return "Wants to edit files"
+        case "WebFetch":
+            let host = (input["url"] as? String).flatMap { URL(string: $0)?.host }
+            return "Wants to open " + (host ?? "a web page")
+        case "":
+            return "Waiting for permission"
+        case let tool where tool.hasPrefix("mcp__"):
+            return "Wants to use " + (tool.split(separator: "_").last.map(String.init) ?? tool)
+        case let tool:
+            return "Wants to use \(tool)"
+        }
+    }
+
     /// A short live description of what a tool call is doing, e.g. "Editing Router.swift".
     var activity: String? {
         guard let tool = toolName else { return nil }

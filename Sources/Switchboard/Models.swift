@@ -116,6 +116,8 @@ struct Agent: Identifiable, Equatable {
     var transcriptPath: String?
     /// The app it runs inside, for agents outside tmux (e.g. Claude vs Claude Micro).
     var hostApp: HostApp?
+    /// The chat's title from its app, e.g. "Cuidaro UI/UX Revamp".
+    var title: String?
 
     var state: AgentState = .idle
     /// Set when the user clears a card; reset whenever the state changes.
@@ -148,7 +150,7 @@ struct Agent: Identifiable, Equatable {
         return name.isEmpty || cwd == NSHomeDirectory() ? "~" : name
     }
 
-    var baseName: String { "\(kind.rawValue) · \(folder)" }
+    var baseName: String { title ?? "\(kind.rawValue) · \(folder)" }
     var canReply: Bool { paneID != nil }
     var question: AgentQuestion? { screenQuestion ?? hookQuestion }
     var inInbox: Bool { (state == .needsYou || state == .done) && dismissedAt == nil }
@@ -160,6 +162,12 @@ struct Agent: Identifiable, Equatable {
         case .working: return activity ?? task ?? "Working…"
         case .idle: return lastMessage.map(Agent.firstLine) ?? "Idle"
         }
+    }
+
+    /// Messages the app adds to a chat on its own, like "<task-notification>" or "<system-reminder>",
+    /// arrive as prompts too; they aren't what you asked for.
+    static func isInjected(_ prompt: String) -> Bool {
+        prompt.range(of: #"^<[a-zA-Z][\w-]*>"#, options: .regularExpression) != nil
     }
 
     static func firstLine(_ s: String) -> String {

@@ -232,6 +232,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func settingsMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
+        let finished = store.agents.filter { $0.state == .done }.count
+        if finished > 0 {
+            menu.addItem(item(finished == 1 ? "Mark finished as seen" : "Mark all \(finished) finished as seen",
+                              #selector(clearFinished), key: ""))
+            menu.addItem(.separator())
+        }
         menu.addItem(item("Open Inbox", #selector(openInbox), key: ""))
         menu.addItem(item("Talk…  (double-tap ⌥ or ⌃⌥Space)", #selector(openTalk), key: ""))
         menu.addItem(.separator())
@@ -273,6 +279,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openInbox() { inbox.show() }
+    @objc private func clearFinished() { store.clearAllFinished() }
     @objc private func openTalk() { router.toggle() }
     @objc private func toggleSide() { toolbar.toggleSide() }
     @objc private func enableAccessibility() { hotkey.requestAccessibility() }
