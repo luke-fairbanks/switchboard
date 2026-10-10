@@ -82,13 +82,12 @@ enum AgentState: String, Codable {
         }
     }
 
+    /// One warm accent for "needs you"; every other state is neutral and told apart by its glyph.
     var color: Color {
         switch self {
-        case .working: Color(red: 0.27, green: 0.55, blue: 1.0)
-        case .needsYou: Color(red: 1.0, green: 0.70, blue: 0.16)
-        case .done: Color(red: 0.22, green: 0.78, blue: 0.45)
+        case .needsYou: Color(red: 1.0, green: 0.54, blue: 0.24)
+        case .working, .done, .marked: Color.primary.opacity(0.6)
         case .idle: Color.gray.opacity(0.55)
-        case .marked: Color(red: 0.64, green: 0.53, blue: 1.0)
         }
     }
 }
@@ -173,7 +172,7 @@ struct Agent: Identifiable, Equatable {
 
     var summary: String {
         switch displayState {
-        case .marked: return note ?? ("Marked unread" + (lastMessage.map { " · " + Agent.firstLine($0) } ?? ""))
+        case .marked: return note ?? lastMessage.map(Agent.firstLine) ?? "Marked unread"
         case .needsYou: return question?.text ?? notice ?? "Waiting for you"
         case .done: return lastMessage.map(Agent.firstLine) ?? "Finished"
         case .working: return activity ?? task ?? "Working…"
@@ -187,9 +186,15 @@ struct Agent: Identifiable, Equatable {
         prompt.range(of: #"^<[a-zA-Z][\w-]*>"#, options: .regularExpression) != nil
     }
 
+    /// The first line of a message as plain text: agents write Markdown, the strip shows words.
     static func firstLine(_ s: String) -> String {
-        let line = s.split(whereSeparator: \.isNewline).first.map(String.init) ?? s
-        return line.trimmingCharacters(in: .whitespaces)
+        let line = s.split(whereSeparator: \.isNewline)
+            .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.map(String.init) ?? s
+        return line
+            .replacingOccurrences(of: #"^\s*(#{1,6}\s+|[-*+]\s+|>\s*|\d+[.)]\s+)"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\*\*|__|`"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\[([^\]]+)\]\([^)]*\)"#, with: "$1", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
     }
 }
 

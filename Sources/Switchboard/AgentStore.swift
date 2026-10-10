@@ -343,7 +343,18 @@ final class AgentStore: ObservableObject {
             }
             if agent.title == nil, let title = chat.title { agent.title = title; changed = true }
             if agent.hostApp == nil, let host = chat.host { agent.hostApp = host; changed = true }
+            var needsMessage = false
+            if agent.transcriptPath == nil {
+                // Claude Code keeps each chat's log at ~/.claude/projects/<cwd, non-alphanumerics as "-">/<session>.jsonl.
+                let folder = chat.cwd.replacingOccurrences(of: "[^A-Za-z0-9]", with: "-", options: .regularExpression)
+                let path = "\(NSHomeDirectory())/.claude/projects/\(folder)/\(chat.sessionID).jsonl"
+                if FileManager.default.fileExists(atPath: path) {
+                    agent.transcriptPath = path
+                    needsMessage = agent.lastMessage == nil
+                }
+            }
             byID[id] = agent
+            if needsMessage { loadLastMessage(id, thenNotify: false) }
         }
         for (id, agent) in byID where agent.markedUnread && !ids.contains(id) {
             if agent.fromMark && agent.lastHookAt == nil {

@@ -299,7 +299,7 @@ struct RouterView: View {
             switch target {
             case .agent(let id):
                 if let agent = store.agent(id) {
-                    AgentDot(state: agent.displayState)
+                    StatusTile(state: agent.displayState, size: 20)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(agent.label).font(.system(size: 13, weight: .semibold))
                         Text(agent.summary).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)

@@ -212,7 +212,7 @@ struct AgentRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
-            AgentDot(state: agent.displayState)
+            StatusTile(state: agent.displayState, size: 20)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(agent.label)

@@ -81,17 +81,22 @@ extension NSScreen {
 
 /// Sizes shared by the SwiftUI pill and the panel/hover geometry in the controller.
 enum EdgeMetrics {
-    static let compactWidth: CGFloat = 22
-    static let expandedWidth: CGFloat = 300
-    static let edgeInset: CGFloat = 6
-    static let shadowPad: CGFloat = 28
-    static let compactRow: CGFloat = 20
-    static let expandedRow: CGFloat = 46
-    static let compactPad: CGFloat = 6
-    static let header: CGFloat = 54
+    static let compactWidth: CGFloat = 20
+    static let expandedWidth: CGFloat = 320
+    /// Flush to the screen edge.
+    static let edgeInset: CGFloat = 0
+    static let shadowPad: CGFloat = 32
+    /// One tally mark per row on the closed tab.
+    static let compactRow: CGFloat = 10
+    static let expandedRow: CGFloat = 48
+    static let compactPad: CGFloat = 10
+    static let header: CGFloat = 60
+    static let sectionHeader: CGFloat = 26
 
     static func compactHeight(_ rows: Int) -> CGFloat { compactPad * 2 + CGFloat(max(rows, 1)) * compactRow }
-    static func expandedHeight(_ rows: Int) -> CGFloat { header + CGFloat(max(rows, 1)) * expandedRow + compactPad }
+    static func expandedHeight(_ rows: Int, sections: Int = 0) -> CGFloat {
+        header + CGFloat(max(rows, 1)) * expandedRow + CGFloat(sections) * sectionHeader + compactPad
+    }
 
     static let expand = Animation.spring(response: 0.38, dampingFraction: 0.84)
 }
@@ -151,6 +156,8 @@ final class EdgeToolbarController {
     private var activeCount = 0
     /// Chats marked unread: listed only while the strip is open.
     private var markedCount = 0
+    /// Section names in the open panel ("Working", "Marked unread").
+    private var sectionCount = 0
     private var waitingCount = 0
     private var forceExpanded = false
 
@@ -272,8 +279,9 @@ final class EdgeToolbarController {
         waitingCount = waiting
         let active = agents.filter { ![.idle, .marked].contains($0.displayState) }.count
         let marked = agents.filter { $0.displayState == .marked }.count
-        if active != activeCount || marked != markedCount {
-            (activeCount, markedCount) = (active, marked)
+        let sections = (agents.contains { $0.displayState == .working } ? 1 : 0) + (marked > 0 ? 1 : 0)
+        if active != activeCount || marked != markedCount || sections != sectionCount {
+            (activeCount, markedCount, sectionCount) = (active, marked, sections)
             layoutAll()
         }
     }
@@ -425,6 +433,7 @@ final class EdgeToolbarController {
     /// How many open rows fit on a display.
     private func maxRows(_ screen: NSScreen) -> Int {
         let room = screen.visibleFrame.height - EdgeMetrics.header - EdgeMetrics.compactPad - 24
+            - 2 * EdgeMetrics.sectionHeader
         return max(2, Int(room / EdgeMetrics.expandedRow))
     }
 
@@ -436,7 +445,7 @@ final class EdgeToolbarController {
     /// Middle of the strip: the display's middle plus the dragged offset, kept on screen when open.
     private func centerY(_ screen: NSScreen, id: CGDirectDisplayID) -> CGFloat {
         let visible = screen.visibleFrame
-        let half = EdgeMetrics.expandedHeight(rows(screen)) / 2 + 8
+        let half = EdgeMetrics.expandedHeight(rows(screen), sections: sectionCount) / 2 + 8
         let wanted = visible.midY + (offsets[id] ?? 0)
         return min(max(wanted, visible.minY + half), visible.maxY - half)
     }
@@ -444,7 +453,7 @@ final class EdgeToolbarController {
     /// The panel is sized for the open state; the pill animates inside it.
     private func panelFrame(_ screen: NSScreen, id: CGDirectDisplayID, left: Bool) -> NSRect {
         let visible = screen.visibleFrame
-        let height = EdgeMetrics.expandedHeight(rows(screen)) + EdgeMetrics.shadowPad * 2
+        let height = EdgeMetrics.expandedHeight(rows(screen), sections: sectionCount) + EdgeMetrics.shadowPad * 2
         let width = EdgeMetrics.expandedWidth + EdgeMetrics.edgeInset + EdgeMetrics.shadowPad
         let x = left ? visible.minX : visible.maxX - width
         return NSRect(x: x, y: centerY(screen, id: id) - height / 2, width: width, height: height)
@@ -453,7 +462,7 @@ final class EdgeToolbarController {
     private func pillRect(_ screen: NSScreen, id: CGDirectDisplayID, left: Bool, expanded: Bool) -> NSRect {
         let visible = screen.visibleFrame
         let width = expanded ? EdgeMetrics.expandedWidth : EdgeMetrics.compactWidth
-        let height = expanded ? EdgeMetrics.expandedHeight(rows(screen)) : EdgeMetrics.compactHeight(compactRows(screen))
+        let height = expanded ? EdgeMetrics.expandedHeight(rows(screen), sections: sectionCount) : EdgeMetrics.compactHeight(compactRows(screen))
         let x = left ? visible.minX + EdgeMetrics.edgeInset : visible.maxX - EdgeMetrics.edgeInset - width
         return NSRect(x: x, y: centerY(screen, id: id) - height / 2, width: width, height: height)
     }
@@ -510,6 +519,18 @@ final class EdgeToolbarController {
 
 // MARK: - Views
 
+/// The strip's colors: a dark tab when closed, light frosted glass when open. One warm accent is
+/// reserved for agents that need you; every other state is neutral and told apart by its shape.
+enum StripPalette {
+    static let ember = Color(red: 1.0, green: 0.54, blue: 0.24)       // marks on the dark tab
+    static let emberInk = Color(red: 0.85, green: 0.40, blue: 0.11)   // accent text on light glass
+    static let ink = Color(red: 0.11, green: 0.11, blue: 0.13)
+    static let ink2 = Color(red: 0.24, green: 0.24, blue: 0.27)
+    static let secondary = Color(red: 0.38, green: 0.38, blue: 0.42)
+    static let tertiary = Color(red: 0.45, green: 0.45, blue: 0.49)
+    static let tab = Color(red: 0.055, green: 0.06, blue: 0.07)
+}
+
 struct EdgeToolbarView: View {
     @ObservedObject var store: AgentStore
     @ObservedObject var model: EdgeToolbarModel
@@ -522,7 +543,7 @@ struct EdgeToolbarView: View {
     @State private var menuHover = false
 
     private var expanded: Bool { model.expanded }
-    /// What the closed strip shows: agents that need you, finished, or are working. Idle ones stay out.
+    /// What the closed tab shows: agents that need you, finished, or are working. Idle ones stay out.
     private var agents: [Agent] { store.byPriority.filter { ![.idle, .marked].contains($0.displayState) } }
     /// Chats you marked unread in Claude: listed only while the strip is open, so they don't make it tall.
     private var markedChats: [Agent] {
@@ -536,6 +557,8 @@ struct EdgeToolbarView: View {
     private var wantsAttention: Bool { needsYou + finished > 0 }
     /// Agents that fit; when they don't all fit, the last slot becomes "+N more".
     private var rows: [Agent] { agents.count > model.maxRows ? Array(agents.prefix(model.maxRows - 1)) : agents }
+    private var waitingRows: [Agent] { rows.filter(isWaiting) }
+    private var workingRows: [Agent] { rows.filter { !isWaiting($0) } }
     private var hidden: Int { agents.count - rows.count }
     /// Room left for marked chats once the active rows (or the placeholder) are placed.
     private var markedRoom: Int { model.maxRows - (agents.isEmpty ? 1 : rows.count + (hidden > 0 ? 1 : 0)) }
@@ -544,19 +567,21 @@ struct EdgeToolbarView: View {
     }
     private var hiddenMarked: Int { markedRoom > 0 ? markedChats.count - markedRows.count : 0 }
 
-    private var shape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: expanded ? 16 : EdgeMetrics.compactWidth / 2, style: .continuous)
+    /// Flush to the screen edge: only the inner corners are rounded.
+    private var shape: UnevenRoundedRectangle {
+        let r: CGFloat = expanded ? 16 : 9
+        return model.onLeft
+            ? UnevenRoundedRectangle(bottomTrailingRadius: r, topTrailingRadius: r, style: .continuous)
+            : UnevenRoundedRectangle(topLeadingRadius: r, bottomLeadingRadius: r, style: .continuous)
     }
 
     var body: some View {
         ZStack(alignment: model.onLeft ? .leading : .trailing) {
             Color.clear
-            pill
-                .padding(model.onLeft ? .leading : .trailing, EdgeMetrics.edgeInset)
-                .offset(x: nudgeOffset)
+            pill.offset(x: nudgeOffset)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .environment(\.colorScheme, .dark)
+        .environment(\.colorScheme, .light)
         .onChange(of: model.nudge) { _, _ in nudge() }
     }
 
@@ -567,25 +592,31 @@ struct EdgeToolbarView: View {
                     .frame(height: expanded ? EdgeMetrics.header : EdgeMetrics.compactPad, alignment: .top)
                     .clipped()
                 if agents.isEmpty {
-                    EdgeRow(agent: nil, expanded: expanded, onLeft: model.onLeft, divider: false, now: context.date,
-                            placeholder: !store.hooksInstalled.claude ? "Connect hooks in ⋯ to see Claude app chats"
-                                : store.agents.isEmpty ? "Run claude or codex to see it here"
-                                : "Nothing is waiting or running",
+                    EdgeRow(agent: nil, expanded: expanded, onLeft: model.onLeft, now: context.date,
+                            placeholder: placeholder, placeholderSymbol: placeholderSymbol,
                             action: {}, clear: nil)
                 }
-                ForEach(Array(rows.enumerated()), id: \.element.id) { index, agent in
-                    EdgeRow(agent: agent, expanded: expanded, onLeft: model.onLeft,
-                            divider: index > 0 && !isWaiting(agent) && isWaiting(rows[index - 1]),
-                            now: context.date, placeholder: "",
+                ForEach(waitingRows) { agent in
+                    EdgeRow(agent: agent, expanded: expanded, onLeft: model.onLeft, now: context.date,
                             action: { onSelect(agent.id) },
                             clear: agent.displayState == .done ? { store.clear(agent.id) } : nil)
+                }
+                if !workingRows.isEmpty {
+                    SectionLabel(title: "Working", expanded: expanded, onLeft: model.onLeft)
+                }
+                ForEach(workingRows) { agent in
+                    EdgeRow(agent: agent, expanded: expanded, onLeft: model.onLeft, now: context.date,
+                            action: { onSelect(agent.id) }, clear: nil)
                 }
                 if hidden > 0 {
                     MoreRow(count: hidden, expanded: expanded, onLeft: model.onLeft, action: onMore)
                 }
-                ForEach(Array(markedRows.enumerated()), id: \.element.id) { index, agent in
-                    EdgeRow(agent: agent, expanded: expanded, onLeft: model.onLeft, divider: index == 0,
-                            now: context.date, placeholder: "", compactHidden: true,
+                if !markedRows.isEmpty {
+                    SectionLabel(title: "Marked unread", expanded: expanded, onLeft: model.onLeft)
+                }
+                ForEach(markedRows) { agent in
+                    EdgeRow(agent: agent, expanded: expanded, onLeft: model.onLeft, now: context.date,
+                            compactHidden: true,
                             noteEditing: model.editingID == agent.id, draft: $model.draft,
                             onEditNote: { onEditNote(agent.id) }, onFinishNote: onFinishNote,
                             action: { onSelect(agent.id) }, clear: nil)
@@ -598,46 +629,59 @@ struct EdgeToolbarView: View {
             }
             .frame(width: EdgeMetrics.expandedWidth)
         }
-        // Content is laid out at full width and revealed by the growing pill, so the dots never move.
+        // Content is laid out at full width and revealed as the tab grows into the panel.
         .frame(width: expanded ? EdgeMetrics.expandedWidth : EdgeMetrics.compactWidth,
                alignment: model.onLeft ? .leading : .trailing)
         .background(background)
         .clipShape(shape)
-        .overlay(shape.strokeBorder(
-            LinearGradient(colors: [.white.opacity(0.22), .white.opacity(0.06)], startPoint: .top, endPoint: .bottom),
-            lineWidth: 0.75))
-        .shadow(color: .black.opacity(expanded ? 0.45 : 0.28), radius: expanded ? 20 : 7, y: expanded ? 8 : 2)
-        .opacity(expanded || wantsAttention ? 1 : (agents.isEmpty ? 0.45 : 0.62))
+        .overlay(shape.strokeBorder(expanded ? Color.black.opacity(0.08) : Color.white.opacity(0.1), lineWidth: 0.5))
+        // Depth: a tight contact shadow plus one soft lift, both well inside the panel's margin.
+        .shadow(color: .black.opacity(expanded ? 0.16 : 0.25), radius: 1, y: 1)
+        .shadow(color: .black.opacity(expanded ? 0.24 : 0.2), radius: expanded ? 14 : 5, y: expanded ? 8 : 2)
+        .opacity(expanded || wantsAttention ? 1 : (agents.isEmpty ? 0.5 : 0.72))
         .animation(EdgeMetrics.expand, value: expanded)
         .animation(.spring(response: 0.45, dampingFraction: 0.82), value: agents.map(\.id) + markedChats.map(\.id))
         .animation(.easeInOut(duration: 0.35), value: wantsAttention)
     }
 
+    /// Closed: a dark tab. Open: light frosted glass. The two cross-fade as the tab grows.
     private var background: some View {
         ZStack {
-            Rectangle().fill(.ultraThinMaterial)
-            Rectangle().fill(Color(red: 0.06, green: 0.07, blue: 0.09).opacity(expanded ? 0.62 : 0.5))
+            Rectangle().fill(.regularMaterial)
+            Rectangle().fill(Color.white.opacity(0.42))
+            Rectangle().fill(StripPalette.tab.opacity(0.9)).opacity(expanded ? 0 : 1)
         }
+    }
+
+    private var placeholder: String {
+        if !store.hooksInstalled.claude { return "Connect hooks in ⋯ to see Claude app chats" }
+        return store.agents.isEmpty ? "Run claude or codex to see it here" : "Nothing is waiting or running"
+    }
+
+    private var placeholderSymbol: String {
+        if !store.hooksInstalled.claude { return "link" }
+        return store.agents.isEmpty ? "sparkle" : "moon"
     }
 
     private var header: some View {
         HStack(alignment: .top, spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(headline)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .font(.system(size: 15, weight: .semibold))
+                    .tracking(-0.25)
+                    .foregroundStyle(StripPalette.ink)
                 Text(detail)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.45))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(StripPalette.secondary)
             }
             .lineLimit(1)
             .frame(maxWidth: .infinity, alignment: .leading)
             Button(action: onMenu) {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(.white.opacity(menuHover ? 0.9 : 0.5))
+                    .foregroundStyle(menuHover ? StripPalette.ink : StripPalette.secondary)
                     .frame(width: 26, height: 26)
-                    .background(Circle().fill(Color.white.opacity(menuHover ? 0.12 : 0)))
+                    .background(Circle().fill(Color.black.opacity(menuHover ? 0.07 : 0)))
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
@@ -645,15 +689,15 @@ struct EdgeToolbarView: View {
             .animation(.easeOut(duration: 0.12), value: menuHover)
             .help("Settings")
         }
-        .padding(.leading, 16)
-        .padding(.trailing, model.onLeft ? 10 : 30)
-        .padding(.top, 12)
+        .padding(.leading, model.onLeft ? EdgeMetrics.compactWidth + 16 : 16)
+        .padding(.trailing, model.onLeft ? 10 : EdgeMetrics.compactWidth + 6)
+        .padding(.top, 15)
         // Grab handle: the whole open strip can be dragged along the edge.
         .overlay(alignment: .top) {
             Capsule()
-                .fill(Color.white.opacity(0.2))
-                .frame(width: 32, height: 4)
-                .padding(.top, 5)
+                .fill(Color.black.opacity(0.13))
+                .frame(width: 30, height: 3.5)
+                .padding(.top, 6)
         }
         .opacity(expanded ? 1 : 0)
         .animation(expanded ? .easeOut(duration: 0.22).delay(0.07) : .easeOut(duration: 0.1), value: expanded)
@@ -671,8 +715,8 @@ struct EdgeToolbarView: View {
         if store.agents.isEmpty { return "Waiting for your first agent" }
         var parts: [String] = []
         if needsYou > 0 && finished > 0 { parts.append("\(finished) finished") }
-        if marked > 0 { parts.append("\(marked) marked unread") }
         if working > 0 { parts.append("\(working) working") }
+        if marked > 0 { parts.append("\(marked) marked unread") }
         if idle > 0 { parts.append("\(idle) idle") }
         return parts.isEmpty ? (agents.count == 1 ? "1 agent" : "\(agents.count) agents") : parts.joined(separator: " · ")
     }
@@ -685,10 +729,29 @@ struct EdgeToolbarView: View {
     private func nudge() {
         guard !expanded else { return }
         let direction: CGFloat = model.onLeft ? 1 : -1
-        withAnimation(.spring(response: 0.16, dampingFraction: 0.6)) { nudgeOffset = 9 * direction }
+        withAnimation(.spring(response: 0.16, dampingFraction: 0.6)) { nudgeOffset = 7 * direction }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
             withAnimation(.spring(response: 0.5, dampingFraction: 0.45)) { nudgeOffset = 0 }
         }
+    }
+}
+
+/// A quiet group name inside the open panel; takes no space on the closed tab.
+struct SectionLabel: View {
+    let title: String
+    let expanded: Bool
+    let onLeft: Bool
+
+    var body: some View {
+        Text(title)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(StripPalette.tertiary)
+            .padding(.leading, onLeft ? EdgeMetrics.compactWidth + 16 : 16)
+            .padding(.bottom, 3)
+            .frame(width: EdgeMetrics.expandedWidth, height: expanded ? EdgeMetrics.sectionHeader : 0,
+                   alignment: .bottomLeading)
+            .opacity(expanded ? 1 : 0)
+            .clipped()
     }
 }
 
@@ -696,10 +759,10 @@ struct EdgeRow: View {
     let agent: Agent?
     let expanded: Bool
     let onLeft: Bool
-    let divider: Bool
     let now: Date
-    let placeholder: String
-    /// Takes no space on the closed strip (marked-unread chats).
+    var placeholder = ""
+    var placeholderSymbol = "moon"
+    /// Takes no space on the closed tab (marked-unread chats).
     var compactHidden = false
     /// Notes on marked-unread chats: what you're waiting on.
     var noteEditing = false
@@ -710,7 +773,7 @@ struct EdgeRow: View {
     /// Marks finished work as seen; shown in place of the wait time while hovering.
     let clear: (() -> Void)?
     @State private var hovering = false
-    @State private var clearHover = false
+    @State private var accessoryHover = false
     @FocusState private var noteFocused: Bool
 
     private var state: AgentState { agent?.displayState ?? .idle }
@@ -731,116 +794,129 @@ struct EdgeRow: View {
     }
 
     private var row: some View {
-            HStack(spacing: 8) {
-                if onLeft { dot }
-                text
-                if !onLeft { dot }
-            }
-            .padding(onLeft ? .trailing : .leading, 10)
-            .frame(width: EdgeMetrics.expandedWidth,
-                   height: expanded ? EdgeMetrics.expandedRow : (compactHidden ? 0 : EdgeMetrics.compactRow))
-            .opacity(compactHidden && !expanded ? 0 : 1)
-            .clipped()
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.white.opacity(hovering && expanded && agent != nil ? 0.09 : 0))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-            )
-            .overlay(alignment: .top) {
-                Rectangle()
-                    .fill(Color.white.opacity(0.09))
-                    .frame(height: 0.5)
-                    .padding(.horizontal, 16)
-                    .opacity(divider && expanded ? 1 : 0)
-            }
-            .contentShape(Rectangle())
+        HStack(spacing: 0) {
+            if onLeft { mark }
+            content
+            if !onLeft { mark }
+        }
+        .frame(width: EdgeMetrics.expandedWidth,
+               height: expanded ? EdgeMetrics.expandedRow : (compactHidden ? 0 : EdgeMetrics.compactRow))
+        .opacity(compactHidden && !expanded ? 0 : 1)
+        .clipped()
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.black.opacity(hovering && expanded && agent != nil ? 0.05 : 0))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+        )
+        .contentShape(Rectangle())
     }
 
-    private var dot: some View {
-        AgentDot(state: state)
-            .frame(width: EdgeMetrics.compactWidth, height: EdgeMetrics.compactRow)
+    /// The tally mark on the closed tab, set against its inner edge. Fades as the panel opens.
+    private var mark: some View {
+        TallyMark(state: agent == nil ? .idle : state)
+            .padding(onLeft ? .trailing : .leading, 5)
+            .frame(width: EdgeMetrics.compactWidth, height: EdgeMetrics.compactRow,
+                   alignment: onLeft ? .trailing : .leading)
+            .opacity(expanded ? 0 : 1)
     }
 
-    private var text: some View {
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
+    private var content: some View {
+        HStack(spacing: 10) {
+            StatusTile(state: state, symbol: agent == nil ? placeholderSymbol : nil)
+            VStack(alignment: .leading, spacing: 3) {
                 Text(agent?.label ?? (placeholder.hasPrefix("Nothing") ? "All quiet" : "No agents yet"))
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(.white)
-                HStack(spacing: 5) {
-                    if let host = agent?.hostApp { HostTag(name: host.name) }
-                    if noteEditing, let draft {
-                        TextField("", text: draft,
-                                  prompt: Text("What are you waiting on?").foregroundStyle(.white.opacity(0.35)))
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.white)
-                            .focused($noteFocused)
-                            .onSubmit { onFinishNote?(true) }
-                            .onExitCommand { onFinishNote?(false) }
-                            .onAppear { DispatchQueue.main.async { noteFocused = true } }
-                    } else if state == .marked, let note = agent?.note {
-                        Image(systemName: "note.text")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(state.color)
-                        Text(note)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.white.opacity(0.85))
-                    } else {
-                        Text(subtitle)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.white.opacity(0.55))
-                    }
-                }
+                    .font(.system(size: 13, weight: .medium))
+                    .tracking(-0.1)
+                    .foregroundStyle(StripPalette.ink)
+                subtitleLine
             }
             .lineLimit(1)
             Spacer(minLength: 4)
-            if noteEditing {
-                Text("⏎ save · esc")
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.35))
-            } else if let onEditNote, hovering && expanded {
-                Button(action: onEditNote) {
-                    Image(systemName: agent?.note == nil ? "square.and.pencil" : "pencil")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(clearHover ? .black : state.color)
-                        .frame(width: 22, height: 22)
-                        .background(Circle().fill(state.color.opacity(clearHover ? 1 : 0.18)))
-                }
-                .buttonStyle(.plain)
-                .onHover { clearHover = $0 }
-                .help(agent?.note == nil ? "Add a note" : "Edit note")
-                .transition(.scale(scale: 0.6).combined(with: .opacity))
-            } else if let clear, hovering && expanded {
-                Button(action: clear) {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(clearHover ? .black : state.color)
-                        .frame(width: 22, height: 22)
-                        .background(Circle().fill(state.color.opacity(clearHover ? 1 : 0.18)))
-                }
-                .buttonStyle(.plain)
-                .onHover { clearHover = $0 }
-                .help("Mark as seen")
-                .transition(.scale(scale: 0.6).combined(with: .opacity))
-            } else if let waited {
-                Text(waited)
-                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(state.color.opacity(0.95))
-                    .transition(.opacity)
-            }
+            accessory
         }
-        .padding(.horizontal, 6)
+        .padding(.leading, 14)
+        .padding(.trailing, onLeft ? 14 : 4)
+        .blur(radius: expanded ? 0 : 3)
         .opacity(expanded ? 1 : 0)
         .offset(x: expanded ? 0 : (onLeft ? -14 : 14))
-        .animation(expanded ? .easeOut(duration: 0.24).delay(0.06) : .easeOut(duration: 0.1), value: expanded)
+        .animation(expanded ? .easeOut(duration: 0.28).delay(0.06) : .easeOut(duration: 0.1), value: expanded)
+    }
+
+    private var subtitleLine: some View {
+        HStack(spacing: 4) {
+            if let host = agent?.hostApp {
+                Text(host.name)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(StripPalette.tertiary)
+                Text("·")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(Color.black.opacity(0.25))
+            }
+            if noteEditing, let draft {
+                TextField("", text: draft,
+                          prompt: Text("What are you waiting on?").foregroundStyle(StripPalette.tertiary))
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(StripPalette.ink)
+                    .focused($noteFocused)
+                    .onSubmit { onFinishNote?(true) }
+                    .onExitCommand { onFinishNote?(false) }
+                    .onAppear { DispatchQueue.main.async { noteFocused = true } }
+            } else if state == .marked, let note = agent?.note {
+                Image(systemName: "note.text")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(StripPalette.secondary)
+                Text(note)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(StripPalette.ink2)
+            } else {
+                Text(subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(StripPalette.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var accessory: some View {
+        if noteEditing {
+            HStack(spacing: 3) {
+                Image(systemName: "return").font(.system(size: 9, weight: .semibold))
+                Text("save").font(.system(size: 10, weight: .medium))
+            }
+            .foregroundStyle(StripPalette.tertiary)
+        } else if let onEditNote, hovering && expanded {
+            circleButton(agent?.note == nil ? "square.and.pencil" : "pencil", action: onEditNote)
+                .help(agent?.note == nil ? "Add a note" : "Edit note")
+        } else if let clear, hovering && expanded {
+            circleButton("checkmark", action: clear).help("Mark as seen")
+        } else if let waited {
+            Text(waited)
+                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                .foregroundStyle(state == .needsYou ? StripPalette.emberInk : StripPalette.tertiary)
+                .transition(.opacity)
+        }
+    }
+
+    private func circleButton(_ symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(accessoryHover ? Color.white : StripPalette.ink2)
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(accessoryHover ? StripPalette.ink : Color.black.opacity(0.06)))
+        }
+        .buttonStyle(.plain)
+        .onHover { accessoryHover = $0 }
+        .transition(.scale(scale: 0.6).combined(with: .opacity))
     }
 
     private var subtitle: String {
         guard let agent else { return placeholder }
         switch agent.displayState {
-        case .marked: return "Marked unread" + (agent.lastMessage.map { " · " + Agent.firstLine($0) } ?? "")
+        // The section name already says it's marked; show what the chat last said.
+        case .marked: return agent.lastMessage.map(Agent.firstLine) ?? "Marked unread"
         case .needsYou: return agent.question?.text ?? agent.notice ?? "Waiting for your answer"
         case .done: return agent.lastMessage.map(Agent.firstLine) ?? "Finished, ready for review"
         case .working: return agent.activity ?? agent.task ?? "Working…"
@@ -866,26 +942,25 @@ struct MoreRow: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 8) {
+            HStack(spacing: 0) {
                 if onLeft { badge }
                 Text("\(count) more agent\(count == 1 ? "" : "s")…")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.7))
-                    .padding(.horizontal, 6)
+                    .foregroundStyle(StripPalette.secondary)
+                    .padding(.leading, 14)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .opacity(expanded ? 1 : 0)
                 if !onLeft { badge }
             }
-            .padding(onLeft ? .trailing : .leading, 10)
             .frame(width: EdgeMetrics.expandedWidth,
                    height: expanded ? EdgeMetrics.expandedRow : (compactHidden ? 0 : EdgeMetrics.compactRow))
             .opacity(compactHidden && !expanded ? 0 : 1)
             .clipped()
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.white.opacity(hovering && expanded ? 0.09 : 0))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
+                    .fill(Color.black.opacity(hovering && expanded ? 0.05 : 0))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
             )
             .contentShape(Rectangle())
         }
@@ -895,148 +970,197 @@ struct MoreRow: View {
 
     private var badge: some View {
         Text("+\(count)")
-            .font(.system(size: 8.5, weight: .bold).monospacedDigit())
-            .foregroundStyle(.white.opacity(0.6))
+            .font(.system(size: 8, weight: .bold).monospacedDigit())
+            .foregroundStyle(Color.white.opacity(0.6))
             .frame(width: EdgeMetrics.compactWidth, height: EdgeMetrics.compactRow)
+            .opacity(expanded ? 0 : 1)
     }
 }
 
-/// Status dot: amber pulses while an agent needs you, blue spins while it works,
-/// green glows when it's done, and idle is a quiet ring. The loops run as Core Animation
-/// animations in the window server, so a strip full of busy agents costs the app no CPU.
-struct AgentDot: NSViewRepresentable {
+/// One short mark per agent on the closed tab: longer and warm when it needs you, solid when
+/// finished, gently breathing while it works.
+struct TallyMark: View {
     let state: AgentState
 
-    func makeNSView(context: Context) -> DotView { DotView() }
-
-    func updateNSView(_ view: DotView, context: Context) {
-        view.configure(state: state, dark: context.environment.colorScheme == .dark)
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: DotView, context: Context) -> CGSize? {
-        CGSize(width: DotView.side, height: DotView.side)
+    var body: some View {
+        switch state {
+        case .needsYou:
+            LayerGlyph(kind: .bar(breathing: false), color: NSColor(StripPalette.ember)).frame(width: 12, height: 3)
+        case .done:
+            LayerGlyph(kind: .bar(breathing: false), color: NSColor.white.withAlphaComponent(0.9)).frame(width: 9, height: 3)
+        case .working:
+            LayerGlyph(kind: .bar(breathing: true), color: .white).frame(width: 9, height: 3)
+        case .marked, .idle:
+            LayerGlyph(kind: .bar(breathing: false), color: NSColor.white.withAlphaComponent(0.35)).frame(width: 6, height: 3)
+        }
     }
 }
 
-final class DotView: NSView {
-    static let side: CGFloat = 18
+/// A small rounded tile showing an agent's state with a drawn glyph. Adapts to light and dark,
+/// so the Inbox and Talk use it too.
+struct StatusTile: View {
+    let state: AgentState
+    var size: CGFloat = 22
+    /// Overrides the glyph, for placeholder rows.
+    var symbol: String?
+    @Environment(\.colorScheme) private var scheme
+
+    private var ink: Color { scheme == .dark ? .white.opacity(0.8) : StripPalette.ink2 }
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: size * 0.32, style: .continuous)
+                .fill(state == .needsYou && symbol == nil ? StripPalette.ember.opacity(0.2)
+                                                          : Color.primary.opacity(scheme == .dark ? 0.1 : 0.06))
+            glyph
+        }
+        .frame(width: size, height: size)
+    }
+
+    @ViewBuilder
+    private var glyph: some View {
+        if let symbol {
+            Image(systemName: symbol)
+                .font(.system(size: size * 0.42, weight: .semibold))
+                .foregroundStyle(ink.opacity(0.7))
+        } else {
+            switch state {
+            case .needsYou:
+                LayerGlyph(kind: .pulse, color: NSColor(scheme == .dark ? StripPalette.ember : StripPalette.emberInk))
+                    .frame(width: size * 0.36, height: size * 0.36)
+            case .working:
+                LayerGlyph(kind: .spinner, color: NSColor(ink))
+                    .frame(width: size * 0.5, height: size * 0.5)
+            case .done:
+                Image(systemName: "checkmark").font(.system(size: size * 0.42, weight: .bold)).foregroundStyle(ink)
+            case .marked:
+                Image(systemName: "bookmark").font(.system(size: size * 0.42, weight: .semibold)).foregroundStyle(ink)
+            case .idle:
+                Image(systemName: "moon").font(.system(size: size * 0.42, weight: .semibold)).foregroundStyle(ink.opacity(0.55))
+            }
+        }
+    }
+}
+
+/// Looping glyphs drawn with Core Animation, which runs the loops in the window server so a
+/// strip full of busy agents costs the app no CPU.
+struct LayerGlyph: NSViewRepresentable {
+    enum Kind: Equatable {
+        case pulse
+        case spinner
+        case bar(breathing: Bool)
+    }
+
+    let kind: Kind
+    let color: NSColor
+
+    func makeNSView(context: Context) -> GlyphLayerView { GlyphLayerView() }
+
+    func updateNSView(_ view: GlyphLayerView, context: Context) {
+        view.configure(kind: kind, color: color)
+    }
+}
+
+final class GlyphLayerView: NSView {
+    private let shape = CAShapeLayer()
     private let halo = CAShapeLayer()
-    private let core = CAShapeLayer()
-    private var shown: (state: AgentState, dark: Bool)?
+    private var kind: LayerGlyph.Kind?
+    private var color: NSColor?
 
     override init(frame: NSRect) {
-        super.init(frame: NSRect(x: 0, y: 0, width: Self.side, height: Self.side))
+        super.init(frame: frame)
         wantsLayer = true
         layer?.addSublayer(halo)
-        layer?.addSublayer(core)
+        layer?.addSublayer(shape)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    override var intrinsicContentSize: NSSize { NSSize(width: Self.side, height: Self.side) }
+    func configure(kind: LayerGlyph.Kind, color: NSColor) {
+        guard kind != self.kind || color != self.color else { return }
+        self.kind = kind
+        self.color = color
+        redraw()
+    }
 
     override func layout() {
         super.layout()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        halo.frame = bounds
-        core.frame = bounds
-        CATransaction.commit()
-        if let shown { draw(shown.state, dark: shown.dark) }
+        redraw()
     }
 
     /// Animations are dropped when the view leaves a window, so restart them when it comes back.
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil, let shown { draw(shown.state, dark: shown.dark) }
+        if window != nil { redraw() }
     }
 
-    func configure(state: AgentState, dark: Bool) {
-        guard shown?.state != state || shown?.dark != dark else { return }
-        shown = (state, dark)
-        draw(state, dark: dark)
-    }
-
-    private func circle(_ diameter: CGFloat) -> CGPath {
-        CGPath(ellipseIn: CGRect(x: bounds.midX - diameter / 2, y: bounds.midY - diameter / 2,
-                                 width: diameter, height: diameter), transform: nil)
-    }
-
-    private func draw(_ state: AgentState, dark: Bool) {
+    private func redraw() {
+        guard let kind, let color, bounds.width > 0, bounds.height > 0 else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        shape.removeAllAnimations()
         halo.removeAllAnimations()
-        core.removeAllAnimations()
-        halo.isHidden = false
-        core.isHidden = false
-        core.shadowOpacity = 0
-        halo.transform = CATransform3DIdentity
-        halo.opacity = 1
-        let color = NSColor(state.color).cgColor
+        shape.frame = bounds
+        halo.frame = bounds
+        shape.transform = CATransform3DIdentity
+        shape.opacity = 1
+        shape.strokeEnd = 1
+        shape.lineWidth = 0
+        shape.strokeColor = nil
+        halo.isHidden = true
+        let cg = color.cgColor
+        let side = min(bounds.width, bounds.height)
+        let square = CGRect(x: bounds.midX - side / 2, y: bounds.midY - side / 2, width: side, height: side)
 
-        switch state {
-        case .needsYou:
-            core.path = circle(8)
-            core.fillColor = color
-            core.shadowColor = color
-            core.shadowRadius = 4
-            core.shadowOffset = .zero
-            core.shadowOpacity = 0.9
-            halo.path = circle(8)
-            halo.fillColor = color.copy(alpha: 0.5)
-            halo.strokeColor = nil
+        switch kind {
+        case .pulse:
+            shape.path = CGPath(ellipseIn: square, transform: nil)
+            shape.fillColor = cg
+            halo.isHidden = false
+            halo.path = shape.path
+            halo.fillColor = cg.copy(alpha: 0.45)
             let scale = CABasicAnimation(keyPath: "transform.scale")
             scale.fromValue = 1
-            scale.toValue = 2.5
+            scale.toValue = 2.4
             let fade = CABasicAnimation(keyPath: "opacity")
             fade.fromValue = 1
             fade.toValue = 0
-            let pulse = CAAnimationGroup()
-            pulse.animations = [scale, fade]
-            pulse.duration = 1.5
-            pulse.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            pulse.repeatCount = .infinity
-            halo.add(pulse, forKey: "pulse")
-        case .working:
-            core.path = circle(4.5)
-            core.fillColor = color
-            let r: CGFloat = 6
-            halo.path = CGPath(ellipseIn: CGRect(x: bounds.midX - r, y: bounds.midY - r, width: r * 2, height: r * 2), transform: nil)
-            halo.fillColor = nil
-            halo.strokeColor = color.copy(alpha: 0.9)
-            halo.lineWidth = 1.6
-            halo.lineCap = .round
-            halo.strokeEnd = 0.68
+            let group = CAAnimationGroup()
+            group.animations = [scale, fade]
+            group.duration = 1.6
+            group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            group.repeatCount = .infinity
+            halo.add(group, forKey: "pulse")
+        case .spinner:
+            let line: CGFloat = 1.6
+            shape.path = CGPath(ellipseIn: square.insetBy(dx: line / 2, dy: line / 2), transform: nil)
+            shape.fillColor = nil
+            shape.strokeColor = cg
+            shape.lineWidth = line
+            shape.lineCap = .round
+            shape.strokeEnd = 0.7
             let spin = CABasicAnimation(keyPath: "transform.rotation.z")
             spin.fromValue = 0
             spin.toValue = -2 * Double.pi
-            spin.duration = 1.2
+            spin.duration = 1.1
             spin.repeatCount = .infinity
-            halo.add(spin, forKey: "spin")
-        case .done:
-            core.path = circle(8)
-            core.fillColor = color
-            core.shadowColor = color
-            core.shadowRadius = 3
-            core.shadowOffset = .zero
-            core.shadowOpacity = 0.7
-            halo.isHidden = true
-        case .marked:
-            // A ringed dot, like a bookmark: something you chose to come back to.
-            core.path = circle(7)
-            core.fillColor = color
-            halo.path = circle(12.5)
-            halo.fillColor = nil
-            halo.strokeColor = color.copy(alpha: 0.55)
-            halo.lineWidth = 1.2
-            halo.strokeEnd = 1
-        case .idle:
-            core.isHidden = true
-            halo.path = circle(6)
-            halo.fillColor = nil
-            halo.strokeColor = (dark ? NSColor.white : NSColor.black).withAlphaComponent(0.4).cgColor
-            halo.lineWidth = 1.2
-            halo.strokeEnd = 1
+            shape.add(spin, forKey: "spin")
+        case .bar(let breathing):
+            shape.path = CGPath(roundedRect: bounds, cornerWidth: bounds.height / 2, cornerHeight: bounds.height / 2,
+                                transform: nil)
+            shape.fillColor = cg
+            if breathing {
+                let breathe = CABasicAnimation(keyPath: "opacity")
+                breathe.fromValue = 0.3
+                breathe.toValue = 0.9
+                breathe.duration = 0.9
+                breathe.autoreverses = true
+                breathe.repeatCount = .infinity
+                breathe.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                // Out of step with its neighbours, so a column of working agents shimmers.
+                breathe.timeOffset = Double.random(in: 0..<1.8)
+                shape.add(breathe, forKey: "breathe")
+            }
         }
         CATransaction.commit()
     }
