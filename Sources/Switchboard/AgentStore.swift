@@ -39,9 +39,14 @@ final class AgentStore: ObservableObject {
     @Published private(set) var tmuxInstalled = true
     @Published private(set) var hooksInstalled = (claude: false, codex: false)
     @Published var toast: String?
+    /// Your notes, by agent id. Kept after a chat is unmarked so they come back if you mark it again.
+    private var notes: [String: String] = [:]
+    private static let notesURL = HookInstaller.directory.appendingPathComponent("notes.json")
 
     /// Called when an agent starts needing the user or finishes.
     var onAttention: ((Agent) -> Void)?
+    /// Debug only: which note is being typed and whether the strip has keyboard focus.
+    var noteDebug: (() -> [String: Any])?
 
     private var byID: [String: Agent] = [:]
     private let work = DispatchQueue(label: "switchboard.work", qos: .userInitiated)
@@ -51,6 +56,8 @@ final class AgentStore: ObservableObject {
     private var pendingWork: DispatchWorkItem?
     private var toastWork: DispatchWorkItem?
     private var titleCheckedAt: [String: Date] = [:]
+    /// Used only on the poll queue.
+    private nonisolated let unreadWatcher = UnreadWatcher()
     private var recentEvents: [String] = []
 
     var inbox: [Agent] {
@@ -67,14 +74,15 @@ final class AgentStore: ObservableObject {
         func rank(_ state: AgentState) -> Int {
             switch state {
             case .needsYou: 0
-            case .done: 1
+            case .done, .marked: 1
             case .working: 2
             case .idle: 3
             }
         }
         return agents.sorted { a, b in
-            if a.state != b.state { return rank(a.state) < rank(b.state) }
-            if a.state == .needsYou || a.state == .done { return a.lastChange < b.lastChange }
+            let (sa, sb) = (a.displayState, b.displayState)
+            if rank(sa) != rank(sb) { return rank(sa) < rank(sb) }
+            if a.isWaiting { return a.lastChange < b.lastChange }
             return a.firstSeen < b.firstSeen
         }
     }
@@ -82,6 +90,10 @@ final class AgentStore: ObservableObject {
     func agent(_ id: String) -> Agent? { byID[id] }
 
     func start() {
+        if let data = try? Data(contentsOf: Self.notesURL),
+           let saved = try? JSONDecoder().decode([String: String].self, from: data) {
+            notes = saved
+        }
         Shell.refineInBackground()
         refreshHookStatus()
         restore()
@@ -103,11 +115,14 @@ final class AgentStore: ObservableObject {
         guard !polling else { return }
         polling = true
         let hookPanes = Set(byID.values.compactMap { $0.lastHookAt != nil ? $0.paneID : nil })
+        let watcher = unreadWatcher
         pollQueue.async { [weak self] in
             let snapshot = Tmux.snapshot(including: hookPanes)
+            let marked = watcher.markedChats()
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     self?.apply(snapshot)
+                    self?.applyMarked(marked)
                     self?.polling = false
                 }
             }
@@ -144,7 +159,7 @@ final class AgentStore: ObservableObject {
             case .working:
                 new = .working
                 agent.idleStreak = 0
-            case .idle, .done:
+            case .idle, .done, .marked:
                 agent.idleStreak += 1
                 // Wait for two quiet polls so a redraw between steps doesn't count as finished.
                 let hookQuiet = agent.lastHookAt.map { now.timeIntervalSince($0) > 2 } ?? true
@@ -167,6 +182,11 @@ final class AgentStore: ObservableObject {
         for (id, agent) in byID where agent.paneID == nil {
             let silence = agent.lastHookAt.map { now.timeIntervalSince($0) } ?? 0
             let gone = agent.agentPID.map { !HostApp.isAlive($0) } ?? false
+            if gone && agent.markedUnread {
+                byID[id]?.agentPID = nil
+                byID[id]?.state = .idle
+                continue
+            }
             if gone || silence > 24 * 3600 || (silence > 4 * 3600 && agent.state != .needsYou) {
                 byID.removeValue(forKey: id)
                 pruned = true
@@ -303,6 +323,52 @@ final class AgentStore: ObservableObject {
         }
     }
 
+    /// Syncs chats you marked unread in the Claude app; ones it didn't know about are added.
+    private func applyMarked(_ marked: [MarkedChat]) {
+        var changed = false
+        let ids = Set(marked.map { "session:\($0.sessionID)" })
+        for chat in marked {
+            let id = "session:\(chat.sessionID)"
+            var agent = byID[id] ?? {
+                var new = Agent(id: id, kind: .claude, cwd: chat.cwd)
+                new.fromMark = true
+                return new
+            }()
+            if byID[id] == nil { changed = true }
+            if !agent.markedUnread {
+                agent.markedUnread = true
+                agent.lastChange = Date()
+                agent.dismissedAt = nil
+                changed = true
+            }
+            if agent.title == nil, let title = chat.title { agent.title = title; changed = true }
+            if agent.hostApp == nil, let host = chat.host { agent.hostApp = host; changed = true }
+            byID[id] = agent
+        }
+        for (id, agent) in byID where agent.markedUnread && !ids.contains(id) {
+            if agent.fromMark && agent.lastHookAt == nil {
+                byID.removeValue(forKey: id)
+            } else {
+                byID[id]?.markedUnread = false
+                byID[id]?.lastChange = Date()
+            }
+            changed = true
+        }
+        if changed { publish() }
+    }
+
+    func setNote(_ id: String, _ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        notes[id] = trimmed.isEmpty ? nil : String(trimmed.prefix(240))
+        publish()
+        let snapshot = notes
+        let url = Self.notesURL
+        work.async {
+            guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
     /// Marks every finished agent as seen.
     func clearAllFinished() {
         for (id, agent) in byID where agent.state == .done {
@@ -369,6 +435,8 @@ final class AgentStore: ObservableObject {
             seen[base, default: 0] += 1
             list[i].label = counts[base, default: 0] > 1 ? "\(base) \(seen[base]!)" : base
             byID[list[i].id]?.label = list[i].label
+            list[i].note = notes[list[i].id]
+            byID[list[i].id]?.note = list[i].note
         }
         if list != agents { agents = list }
     }
@@ -624,18 +692,21 @@ final class AgentStore: ObservableObject {
             var d: [String: Any] = [
                 "id": a.id, "label": a.label, "kind": a.kind.rawValue, "state": a.state.rawValue,
                 "cwd": a.cwd, "inInbox": a.inInbox, "canReply": a.canReply,
+                "shown": a.displayState.rawValue, "markedUnread": a.markedUnread,
             ]
             if let q = a.question {
                 d["question"] = ["text": q.text, "options": q.options.map { ["n": $0.number, "label": $0.label] }]
             }
             if let n = a.notice { d["notice"] = n }
             if let m = a.lastMessage { d["lastMessage"] = String(m.prefix(400)) }
+            if let n = a.note { d["note"] = n }
             if let p = a.paneID { d["pane"] = p }
             if let h = a.hostApp { d["host"] = h.name; d["hostPid"] = Int(h.pid) }
             return d
         }
         return (try? JSONSerialization.data(withJSONObject: ["tmuxInstalled": tmuxInstalled, "agents": list,
                                                              "accessibility": AXIsProcessTrusted(),
+                                                             "noteEditing": noteDebug?() ?? [:],
                                                              "recentEvents": recentEvents],
                                             options: [.prettyPrinted, .sortedKeys])) ?? Data()
     }

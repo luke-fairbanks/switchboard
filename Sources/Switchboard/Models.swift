@@ -69,6 +69,8 @@ enum AgentKind: String, CaseIterable, Codable {
 
 enum AgentState: String, Codable {
     case working, needsYou, done, idle
+    /// Display only: a chat you marked unread in the Claude app. Never stored in `Agent.state`.
+    case marked
 
     var label: String {
         switch self {
@@ -76,6 +78,7 @@ enum AgentState: String, Codable {
         case .needsYou: "Needs you"
         case .done: "Done"
         case .idle: "Idle"
+        case .marked: "Marked unread"
         }
     }
 
@@ -85,6 +88,7 @@ enum AgentState: String, Codable {
         case .needsYou: Color(red: 1.0, green: 0.70, blue: 0.16)
         case .done: Color(red: 0.22, green: 0.78, blue: 0.45)
         case .idle: Color.gray.opacity(0.55)
+        case .marked: Color(red: 0.64, green: 0.53, blue: 1.0)
         }
     }
 }
@@ -128,6 +132,12 @@ struct Agent: Identifiable, Equatable {
     var needsYouFromHook = false
     var notice: String?
     var lastMessage: String?
+    /// You marked this chat unread in the Claude app's sidebar.
+    var markedUnread = false
+    /// Your note on it, e.g. what you're waiting on.
+    var note: String?
+    /// Known only because it's marked unread (its process isn't running).
+    var fromMark = false
     /// The request it's working on, from the last prompt you sent it.
     var task: String?
     /// What it's doing right now, e.g. "Editing Router.swift".
@@ -153,10 +163,17 @@ struct Agent: Identifiable, Equatable {
     var baseName: String { title ?? "\(kind.rawValue) · \(folder)" }
     var canReply: Bool { paneID != nil }
     var question: AgentQuestion? { screenQuestion ?? hookQuestion }
-    var inInbox: Bool { (state == .needsYou || state == .done) && dismissedAt == nil }
+    /// What to show: a chat you marked unread stays marked until it needs you or starts working.
+    var displayState: AgentState {
+        markedUnread && (state == .idle || state == .done) ? .marked : state
+    }
+
+    var isWaiting: Bool { [.needsYou, .done, .marked].contains(displayState) }
+    var inInbox: Bool { isWaiting && dismissedAt == nil }
 
     var summary: String {
-        switch state {
+        switch displayState {
+        case .marked: return note ?? ("Marked unread" + (lastMessage.map { " · " + Agent.firstLine($0) } ?? ""))
         case .needsYou: return question?.text ?? notice ?? "Waiting for you"
         case .done: return lastMessage.map(Agent.firstLine) ?? "Finished"
         case .working: return activity ?? task ?? "Working…"

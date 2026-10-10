@@ -212,7 +212,7 @@ struct AgentRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
-            AgentDot(state: agent.state)
+            AgentDot(state: agent.displayState)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(agent.label)
@@ -268,6 +268,13 @@ struct AgentDetailView: View {
                     if agent.state == .needsYou, let question = agent.question {
                         questionView(question)
                     }
+                    if let note = agent.note {
+                        Label(note, systemImage: "note.text")
+                            .font(.system(size: 13, weight: .medium))
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(AgentState.marked.color.opacity(0.14)))
+                    }
                     if agent.state != .needsYou, let message = agent.lastMessage {
                         finishedView(message)
                     }
@@ -288,7 +295,7 @@ struct AgentDetailView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
                 Text(agent.label).font(.system(size: 19, weight: .bold))
-                StateBadge(state: agent.state)
+                StateBadge(state: agent.displayState)
                 Spacer()
                 if agent.canReply || agent.hostApp != nil {
                     Button { store.open(agent.id) } label: {

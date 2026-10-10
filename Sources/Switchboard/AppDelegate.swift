@@ -133,6 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         server.stateJSON = { [weak self] in
             MainActor.assumeIsolated { self?.store.stateJSON() ?? Data() }
         }
+        store.noteDebug = { [weak self] in self?.toolbar.debugNoteState ?? [:] }
         server.onDebug = { [weak self] action, args in
             MainActor.assumeIsolated { self?.debugAction(action, args) ?? false }
         }
@@ -185,6 +186,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             toolbar.debugDrag(by: CGFloat(args["dy"] as? Double ?? 0))
         case "mouse":
             toolbar.debugMouse(dy: CGFloat(args["dy"] as? Double ?? 0))
+        case "note":
+            guard let id else { return false }
+            store.setNote(id, args["text"] as? String ?? "")
+        case "editnote":
+            guard let id else { return false }
+            toolbar.debugEditNote(id)
+        case "type":
+            // Posts key presses to Switchboard's own event queue; they go to its key window.
+            guard let window = NSApp.keyWindow else { return false }
+            func key(_ characters: String, _ code: UInt16) {
+                for type in [NSEvent.EventType.keyDown, .keyUp] {
+                    if let e = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                windowNumber: window.windowNumber, context: nil, characters: characters,
+                                                charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code) {
+                        NSApp.postEvent(e, atStart: false)
+                    }
+                }
+            }
+            for ch in (args["text"] as? String ?? "") { key(String(ch), 0) }
+            if let finish = args["finish"] as? String { finish == "return" ? key("\r", 36) : key("\u{1b}", 53) }
         case "menu":
             DispatchQueue.main.async { self.showMenu() }
         case "menuclose":
