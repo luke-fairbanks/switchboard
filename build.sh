@@ -29,7 +29,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSAppleEventsUsageDescription</key><string>Switchboard opens your agents' tmux sessions in Terminal.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Switchboard opens the exact chat you click in the Claude app.</string>
 </dict>
 </plist>
 PLIST

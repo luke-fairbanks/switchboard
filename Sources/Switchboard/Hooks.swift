@@ -6,7 +6,6 @@ import Network
 /// One hook event from Claude Code or Codex, forwarded by `switchboard-hook`.
 struct HookEvent {
     var agent: String
-    var pane: String?
     /// Parent of the hook process: the agent itself or a shell it spawned.
     var pid: pid_t?
     var name: String
@@ -32,7 +31,6 @@ struct HookEvent {
             return nil
         }
         agent = headers["x-agent"] ?? "claude"
-        pane = headers["x-pane"].flatMap { $0.hasPrefix("%") ? $0 : nil }
         pid = headers["x-pid"].flatMap { pid_t($0) }
         name = string("hook_event_name", "type", "event") ?? "unknown"
         sessionID = string("session_id", "thread_id", "thread-id", "conversation_id")

@@ -4,6 +4,7 @@ import Foundation
 /// A chat you marked unread in a Claude desktop app's sidebar.
 struct MarkedChat {
     let sessionID: String  // Claude Code's session id, the same one hooks report
+    let localID: String    // the app's own id for the chat ("local_…"), used in claude:// links
     let title: String?
     let cwd: String
     let host: HostApp?
@@ -63,16 +64,28 @@ final class UnreadWatcher {
 
     // MARK: Session files
 
+    /// Session files are large (hundreds of KB) and change with every message, so each one is
+    /// parsed only when its modification date moves.
+    private var sessionCache: [String: (modified: Date, chat: MarkedChat?)] = [:]
+
     private func session(_ localID: String, in dir: URL, host: HostApp?) -> MarkedChat? {
         let key = dir.path + "/" + localID
-        let url = sessionFiles[key] ?? Self.findSessionFile(localID, in: dir)
-        guard let url, let data = try? Data(contentsOf: url),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let sessionID = obj["cliSessionId"] as? String,
-              obj["isArchived"] as? Bool != true else { return nil }
+        guard let url = sessionFiles[key] ?? Self.findSessionFile(localID, in: dir) else { return nil }
         sessionFiles[key] = url
-        return MarkedChat(sessionID: sessionID, title: obj["title"] as? String,
-                          cwd: obj["cwd"] as? String ?? NSHomeDirectory(), host: host)
+        let modified = Self.modified(url)
+        if let cached = sessionCache[key], cached.modified == modified {
+            return cached.chat.map { MarkedChat(sessionID: $0.sessionID, localID: localID, title: $0.title, cwd: $0.cwd, host: host) }
+        }
+        var chat: MarkedChat?
+        if let data = try? Data(contentsOf: url),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let sessionID = obj["cliSessionId"] as? String,
+           obj["isArchived"] as? Bool != true {
+            chat = MarkedChat(sessionID: sessionID, localID: localID, title: obj["title"] as? String,
+                              cwd: obj["cwd"] as? String ?? NSHomeDirectory(), host: host)
+        }
+        sessionCache[key] = (modified, chat)
+        return chat
     }
 
     /// claude-code-sessions/<account>/<workspace>/local_<id>.json
@@ -83,6 +96,62 @@ final class UnreadWatcher {
             for workspace in (try? fm.contentsOfDirectory(at: account, includingPropertiesForKeys: nil)) ?? [] {
                 let candidate = workspace.appendingPathComponent(localID + ".json")
                 if fm.fileExists(atPath: candidate.path) { return candidate }
+            }
+        }
+        return nil
+    }
+
+    // MARK: Opening a chat
+
+    private var localIDs: [String: String] = [:]  // Claude Code session id → app chat id
+    private var indexed: Set<String> = []          // session files already read
+
+    /// The app's id for a chat ("local_…"), from each profile's session files. The Claude Code session
+    /// id that hooks report sits near the start of each file, so only the first few KB are read, and
+    /// each file only once.
+    func localID(forSession sessionID: String) -> String? {
+        if let known = localIDs[sessionID] { return known }
+        reindex()
+        return localIDs[sessionID]
+    }
+
+    /// Debug: what the index holds.
+    func debugIndex(_ sessions: [String]) -> [String: Any] {
+        ["indexedFiles": indexed.count, "knownSessions": localIDs.count,
+         "lookups": Dictionary(uniqueKeysWithValues: sessions.map { ($0, localIDs[$0] ?? "missing") })]
+    }
+
+    private func reindex() {
+        let fm = FileManager.default
+        let marker = Data("\"cliSessionId\":\"".utf8)
+        for dir in Self.dataDirectories() {
+            let root = dir.appendingPathComponent("claude-code-sessions")
+            for account in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] {
+                for workspace in (try? fm.contentsOfDirectory(at: account, includingPropertiesForKeys: nil)) ?? [] {
+                    for file in (try? fm.contentsOfDirectory(at: workspace, includingPropertiesForKeys: nil)) ?? []
+                    where file.lastPathComponent.hasPrefix("local_") && file.pathExtension == "json"
+                        && !indexed.contains(file.path) {
+                        // The app rewrites a busy chat's file many times a second, so a read can land
+                        // on a half-written file: try a few times, and if it still fails, try again on
+                        // the next lookup instead of skipping the file for good.
+                        guard let session = Self.sessionID(in: file, marker: marker) else { continue }
+                        localIDs[session] = file.deletingPathExtension().lastPathComponent
+                        indexed.insert(file.path)
+                    }
+                }
+            }
+        }
+    }
+
+    private static func sessionID(in file: URL, marker: Data) -> String? {
+        for attempt in 0..<4 {
+            if attempt > 0 { Thread.sleep(forTimeInterval: 0.04) }
+            guard let handle = try? FileHandle(forReadingFrom: file) else { continue }
+            let head = (try? handle.read(upToCount: 4096)) ?? Data()
+            try? handle.close()
+            if let start = head.range(of: marker)?.upperBound,
+               let end = head[start...].firstIndex(of: UInt8(ascii: "\"")) {
+                return String(decoding: head[start..<end], as: UTF8.self)
             }
         }
         return nil

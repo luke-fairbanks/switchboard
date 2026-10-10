@@ -9,12 +9,10 @@ final class InboxWindowController: NSObject, NSWindowDelegate {
     let window: NSWindow
     let ui = InboxUI()
     private let store: AgentStore
-    private let onTalk: () -> Void
     private var keyMonitor: Any?
 
     init(store: AgentStore, actions: InboxActions) {
         self.store = store
-        self.onTalk = actions.talk
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 660),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
@@ -56,41 +54,23 @@ final class InboxWindowController: NSObject, NSWindowDelegate {
         window.orderFrontRegardless()
     }
 
-    /// Inbox shortcuts. Letters only act when the reply field isn't being edited.
+    /// Inbox shortcuts: J/K or arrows move, O or Return opens the chat, E clears.
     private func handle(_ event: NSEvent) -> Bool {
-        if event.keyCode == 53, let undone = store.undo() {
-            if case .text(let text) = undone.payload { ui.replyText = text }
-            return true
-        }
-        let editing = (window.firstResponder as? NSTextView)?.isFieldEditor == true
-        if editing {
-            if event.keyCode == 53 { window.makeFirstResponder(nil); return true }
-            return false
-        }
         guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
         let list = ui.tab == .inbox ? store.inbox : store.agents
         let selected = store.selected
-
         switch event.keyCode {
         case 125: store.moveSelection(1, in: list); return true   // down
         case 126: store.moveSelection(-1, in: list); return true  // up
-        case 36:  ui.focusReply += 1; return true                 // return
+        case 36: if let selected { store.open(selected.id) }; return true  // return
         default: break
         }
-        guard let key = event.charactersIgnoringModifiers?.lowercased() else { return false }
-        switch key {
+        switch event.charactersIgnoringModifiers?.lowercased() {
         case "j": store.moveSelection(1, in: list)
         case "k": store.moveSelection(-1, in: list)
         case "e": if let selected { store.clear(selected.id) }
-        case "r": ui.focusReply += 1
         case "o": if let selected { store.open(selected.id) }
-        case "t": onTalk()
-        case "1", "2", "3", "4", "5", "6", "7", "8", "9":
-            guard let selected, let number = Int(key),
-                  let option = selected.question?.options.first(where: { $0.number == number }) else { return false }
-            store.answer(selected.id, option: option)
-        default:
-            return false
+        default: return false
         }
         return true
     }
@@ -103,7 +83,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let notifier = Notifier()
     private var inbox: InboxWindowController!
     private var toolbar: EdgeToolbarController!
-    private var router: RouterController!
     private var hotkey: HotkeyMonitor!
     private var cancellables = Set<AnyCancellable>()
 
@@ -111,10 +90,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         installMainMenu()
         HookInstaller.writeScript()
 
-        router = RouterController(store: store)
-        let actions = InboxActions(talk: { [weak self] in self?.router.toggle() },
-                                   connectHooks: { [weak self] in self?.connectHooks() },
-                                   menu: { [weak self] in self?.showMenu() })
+        let actions = InboxActions(connectHooks: { [weak self] in self?.connectHooks() },
+                                   menu: { [weak self] in self?.showMenu() },
+                                   openStrip: { [weak self] in self?.toolbar.toggleKeyboard() })
         inbox = InboxWindowController(store: store, actions: actions)
         toolbar = EdgeToolbarController(store: store,
                                         onSelect: { [weak self] id in self?.select(id) },
@@ -126,6 +104,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         notifier.shouldSuppress = { [weak self] in self?.inbox.isKey ?? false }
         notifier.setup()
         store.onAttention = { [weak self] agent in self?.notifier.post(agent) }
+        store.onSnoozeEnded = { [weak self] agent in
+            self?.notifier.postSnoozeEnded(agent)
+            self?.toolbar.nudge()
+        }
 
         server.onEvent = { [weak self] event in
             MainActor.assumeIsolated { self?.store.ingest(event) }
@@ -143,7 +125,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSLog("Switchboard: couldn't listen on port \(HookServer.defaultPort): \(error)")
         }
 
-        hotkey = HotkeyMonitor { [weak self] in self?.router.toggle() }
+        // Double-tap ⌥ (or ⌃⌥Space) opens the strip for the keyboard.
+        hotkey = HotkeyMonitor { [weak self] in self?.toolbar.toggleKeyboard() }
         hotkey.start()
 
         store.start()
@@ -157,19 +140,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func debugAction(_ action: String, _ args: [String: Any]) -> Bool {
         let id = args["agent"] as? String
         switch action {
-        case "answer":
-            guard let id, let n = args["option"] as? Int,
-                  let option = store.agent(id)?.question?.options.first(where: { $0.number == n }) else { return false }
-            store.answer(id, option: option)
-        case "reply":
-            guard let id, let text = args["text"] as? String else { return false }
-            store.reply(id, text: text)
-        case "start":
-            guard let cwd = args["cwd"] as? String, let prompt = args["prompt"] as? String,
-                  let kind = AgentKind(rawValue: args["kind"] as? String ?? "claude") else { return false }
-            store.startAgent(kind: kind, cwd: cwd, prompt: prompt)
-        case "undo":
-            return store.undo() != nil
         case "clear":
             guard let id else { return false }
             store.clear(id)
@@ -178,8 +148,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "open":
             guard let id else { return false }
             store.open(id)
-        case "talk":
-            router.toggle()
+        case "lookup":
+            guard let id else { return false }
+            store.debugLookup(id)
+        case "keyboard":
+            toolbar.toggleKeyboard()
+        case "snooze":
+            guard let id else { return false }
+            store.snooze(id, until: Date().addingTimeInterval((args["seconds"] as? Double) ?? 3600))
         case "expand":
             toolbar.setForceExpanded(args["on"] as? Bool ?? true)
         case "drag":
@@ -205,6 +181,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             for ch in (args["text"] as? String ?? "") { key(String(ch), 0) }
+            for code in (args["keys"] as? [Int] ?? []) { key("", UInt16(code)) }
             if let finish = args["finish"] as? String { finish == "return" ? key("\r", 36) : key("\u{1b}", 53) }
         case "menu":
             DispatchQueue.main.async { self.showMenu() }
@@ -216,10 +193,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
-    /// Agents you can answer from here open in the Inbox; the rest open in the app they run in.
+    /// Takes you to the chat in the app it runs in; agents without a known app open in the Inbox.
     private func select(_ id: String) {
         let agent = store.agent(id)
-        if let agent, !agent.canReply, agent.hostApp != nil {
+        if let agent, agent.hostApp != nil {
             if !AXIsProcessTrusted(), !UserDefaults.standard.bool(forKey: "askedAccessibilityForSwitching") {
                 // Needed to press the app's Dock icon, which is what takes you to the right desktop.
                 UserDefaults.standard.set(true, forKey: "askedAccessibilityForSwitching")
@@ -260,7 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(.separator())
         }
         menu.addItem(item("Open Inbox", #selector(openInbox), key: ""))
-        menu.addItem(item("Talk…  (double-tap ⌥ or ⌃⌥Space)", #selector(openTalk), key: ""))
+        menu.addItem(item("Open strip  (double-tap ⌥ or ⌃⌥Space)", #selector(openStrip), key: ""))
         menu.addItem(.separator())
         let toolbarItem = item("Show edge toolbar", #selector(toggleToolbar), key: "")
         toolbarItem.state = toolbar.isVisible ? .on : .off
@@ -301,7 +278,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openInbox() { inbox.show() }
     @objc private func clearFinished() { store.clearAllFinished() }
-    @objc private func openTalk() { router.toggle() }
+    @objc private func openStrip() { toolbar.toggleKeyboard() }
     @objc private func toggleSide() { toolbar.toggleSide() }
     @objc private func enableAccessibility() { hotkey.requestAccessibility() }
     @objc private func connectHooksAction() { connectHooks() }

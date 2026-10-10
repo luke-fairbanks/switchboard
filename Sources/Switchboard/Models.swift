@@ -14,57 +14,6 @@ enum AgentKind: String, CaseIterable, Codable {
         case .other: "Agent"
         }
     }
-
-    /// Command used to start a new interactive session with an initial prompt.
-    /// Override per kind with `defaults write local.switchboard.app launchCommand.claude "claude --model opus"`.
-    var launchCommand: String? {
-        if let custom = UserDefaults.standard.string(forKey: "launchCommand.\(rawValue)"), !custom.isEmpty {
-            return custom
-        }
-        switch self {
-        case .claude: return "claude"
-        case .codex: return "codex"
-        case .opencode: return "opencode"
-        case .gemini: return "gemini"
-        case .amp: return "amp"
-        case .other: return nil
-        }
-    }
-
-    /// Kinds whose CLI is installed and can be started from Talk.
-    static var launchable: [AgentKind] {
-        allCases.filter { kind in
-            guard let command = kind.launchCommand?.split(separator: " ").first.map(String.init) else { return false }
-            return command.hasPrefix("/") ? FileManager.default.isExecutableFile(atPath: command) : Shell.which(command) != nil
-        }
-    }
-
-    /// Recognises an agent CLI from a process's argument string.
-    static func detect(args: String) -> AgentKind? {
-        let tokens = args.split(separator: " ", omittingEmptySubsequences: true).prefix(3).map(String.init)
-        guard let first = tokens.first else { return nil }
-        var candidates = [first]
-        let runner = (first as NSString).lastPathComponent.lowercased()
-        let interpreters: Set<String> = ["node", "bun", "deno", "sh", "bash", "zsh"]
-        if interpreters.contains(runner) || runner.hasPrefix("python"), tokens.count > 1 {
-            candidates.append(tokens[1])
-        }
-        for candidate in candidates {
-            switch (candidate as NSString).lastPathComponent.lowercased() {
-            case "claude": return .claude
-            case "codex": return .codex
-            case "opencode": return .opencode
-            case "gemini": return .gemini
-            case "amp": return .amp
-            default: break
-            }
-            if candidate.contains("@anthropic-ai/claude-code") { return .claude }
-            if candidate.contains("@openai/codex") { return .codex }
-            if candidate.contains("opencode-ai") { return .opencode }
-            if candidate.contains("@google/gemini-cli") { return .gemini }
-        }
-        return nil
-    }
 }
 
 enum AgentState: String, Codable {
@@ -110,14 +59,14 @@ struct Agent: Identifiable, Equatable {
     var cwd: String
     var label = ""
 
-    // tmux location; nil when the agent only reports through hooks
-    var paneID: String?
-    var tmuxSession: String?
+    /// The agent's own process; when it exits, the chat was closed.
     var agentPID: Int32?
 
     var sessionID: String?
+    /// The Claude app's id for this chat ("local_…"), used to open it directly.
+    var appSessionID: String?
     var transcriptPath: String?
-    /// The app it runs inside, for agents outside tmux (e.g. Claude vs Claude Micro).
+    /// The app it runs inside (e.g. Claude vs Claude Micro, or a terminal).
     var hostApp: HostApp?
     /// The chat's title from its app, e.g. "Cuidaro UI/UX Revamp".
     var title: String?
@@ -125,16 +74,15 @@ struct Agent: Identifiable, Equatable {
     var state: AgentState = .idle
     /// Set when the user clears a card; reset whenever the state changes.
     var dismissedAt: Date?
-    var screen = ""
-    var screenQuestion: AgentQuestion?
     var hookQuestion: AgentQuestion?
-    var needsYouFromHook = false
     var notice: String?
     var lastMessage: String?
     /// You marked this chat unread in the Claude app's sidebar.
     var markedUnread = false
     /// Your note on it, e.g. what you're waiting on.
     var note: String?
+    /// While snoozed, a marked chat stays out of the strip until this time.
+    var snoozedUntil: Date?
     /// Known only because it's marked unread (its process isn't running).
     var fromMark = false
     /// The request it's working on, from the last prompt you sent it.
@@ -145,8 +93,6 @@ struct Agent: Identifiable, Equatable {
     var firstSeen = Date()
     var lastChange = Date()
     var lastHookAt: Date?
-    var idleStreak = 0
-    var seenByPoller = false
 
     init(id: String, kind: AgentKind, cwd: String) {
         self.id = id
@@ -160,15 +106,15 @@ struct Agent: Identifiable, Equatable {
     }
 
     var baseName: String { title ?? "\(kind.rawValue) · \(folder)" }
-    var canReply: Bool { paneID != nil }
-    var question: AgentQuestion? { screenQuestion ?? hookQuestion }
+    var question: AgentQuestion? { hookQuestion }
+    var isSnoozed: Bool { snoozedUntil.map { $0 > Date() } ?? false }
     /// What to show: a chat you marked unread stays marked until it needs you or starts working.
     var displayState: AgentState {
         markedUnread && (state == .idle || state == .done) ? .marked : state
     }
 
     var isWaiting: Bool { [.needsYou, .done, .marked].contains(displayState) }
-    var inInbox: Bool { isWaiting && dismissedAt == nil }
+    var inInbox: Bool { isWaiting && dismissedAt == nil && !isSnoozed }
 
     var summary: String {
         switch displayState {

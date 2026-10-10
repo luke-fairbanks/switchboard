@@ -3,48 +3,26 @@ import ApplicationServices
 import Foundation
 import SwiftUI
 
-enum SendPayload {
-    case key(String, label: String)
-    case text(String)
-    case newAgent(kind: AgentKind, cwd: String, prompt: String)
-}
-
-struct PendingSend: Identifiable {
-    let id = UUID()
-    let agentID: String?
-    let target: String
-    let payload: SendPayload
-    let deadline: Date
-    let onCommit: (() -> Void)?
-
-    var summary: String {
-        switch payload {
-        case .key(_, let label): return label
-        case .text(let text): return "“\(text.count > 60 ? text.prefix(57) + "…" : text)”"
-        case .newAgent(let kind, _, let prompt):
-            return "“\(prompt.count > 48 ? prompt.prefix(45) + "…" : prompt)” to a new \(kind.displayName) agent"
-        }
-    }
-}
-
-/// Every agent Switchboard knows about, merged from tmux polling and hook events.
+/// Every agent Switchboard knows about, from hook events and the Claude apps' unread lists.
 @MainActor
 final class AgentStore: ObservableObject {
-    static let undoDelay: TimeInterval = 2
     static let pollInterval: TimeInterval = 1.5
 
     @Published private(set) var agents: [Agent] = []
     @Published var selectedID: String?
-    @Published private(set) var pending: PendingSend?
-    @Published private(set) var tmuxInstalled = true
     @Published private(set) var hooksInstalled = (claude: false, codex: false)
     @Published var toast: String?
     /// Your notes, by agent id. Kept after a chat is unmarked so they come back if you mark it again.
     private var notes: [String: String] = [:]
+    /// When each snoozed chat comes back, by agent id.
+    private var snoozes: [String: Date] = [:]
     private static let notesURL = HookInstaller.directory.appendingPathComponent("notes.json")
+    private static let snoozesURL = HookInstaller.directory.appendingPathComponent("snoozes.json")
 
     /// Called when an agent starts needing the user or finishes.
     var onAttention: ((Agent) -> Void)?
+    /// Called when a snoozed chat comes back.
+    var onSnoozeEnded: ((Agent) -> Void)?
     /// Debug only: which note is being typed and whether the strip has keyboard focus.
     var noteDebug: (() -> [String: Any])?
 
@@ -53,11 +31,10 @@ final class AgentStore: ObservableObject {
     private let pollQueue = DispatchQueue(label: "switchboard.poll", qos: .utility)
     private var timer: Timer?
     private var polling = false
-    private var pendingWork: DispatchWorkItem?
     private var toastWork: DispatchWorkItem?
     private var titleCheckedAt: [String: Date] = [:]
     /// Used only on the poll queue.
-    private nonisolated let unreadWatcher = UnreadWatcher()
+    private nonisolated let claudeApps = UnreadWatcher()
     private var recentEvents: [String] = []
 
     var inbox: [Agent] {
@@ -66,8 +43,6 @@ final class AgentStore: ObservableObject {
             return a.lastChange > b.lastChange
         }
     }
-
-    var needsYouCount: Int { agents.filter { $0.state == .needsYou }.count }
 
     /// Agents waiting on you first (longest wait at the top), then working, then idle.
     var byPriority: [Agent] {
@@ -86,15 +61,13 @@ final class AgentStore: ObservableObject {
             return a.firstSeen < b.firstSeen
         }
     }
+
     var selected: Agent? { selectedID.flatMap { byID[$0] } }
     func agent(_ id: String) -> Agent? { byID[id] }
 
     func start() {
-        if let data = try? Data(contentsOf: Self.notesURL),
-           let saved = try? JSONDecoder().decode([String: String].self, from: data) {
-            notes = saved
-        }
-        Shell.refineInBackground()
+        notes = Self.load(Self.notesURL) ?? [:]
+        snoozes = Self.load(Self.snoozesURL) ?? [:]
         refreshHookStatus()
         restore()
         poll()
@@ -111,88 +84,45 @@ final class AgentStore: ObservableObject {
 
     // MARK: Polling
 
+    /// Reads the Claude apps' unread lists, drops chats that closed, and wakes snoozed chats.
     func poll() {
         guard !polling else { return }
         polling = true
-        let hookPanes = Set(byID.values.compactMap { $0.lastHookAt != nil ? $0.paneID : nil })
-        let watcher = unreadWatcher
+        let apps = claudeApps
         pollQueue.async { [weak self] in
-            let snapshot = Tmux.snapshot(including: hookPanes)
-            let marked = watcher.markedChats()
+            let marked = apps.markedChats()
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    self?.apply(snapshot)
-                    self?.applyMarked(marked)
-                    self?.polling = false
+                    guard let self else { return }
+                    self.applyMarked(marked)
+                    self.prune()
+                    self.wakeSnoozed()
+                    self.polling = false
                 }
             }
         }
     }
 
-    private func apply(_ snapshot: PollSnapshot) {
-        tmuxInstalled = snapshot.tmuxInstalled
+    /// Agents leave when their process exits (the chat was closed), or after a long silence
+    /// if we never learned their process. Marked chats stay until they're unmarked.
+    private func prune() {
         let now = Date()
-        var seen = Set<String>()
-
-        for pane in snapshot.panes {
-            let id = "tmux:\(pane.pane.id)"
-            seen.insert(id)
-            var agent = byID[id] ?? Agent(id: id, kind: pane.kind ?? .other, cwd: pane.pane.cwd)
-            let isNew = !agent.seenByPoller
-            agent.seenByPoller = true
-            if let kind = pane.kind { agent.kind = kind }
-            agent.paneID = pane.pane.id
-            agent.tmuxSession = pane.pane.session
-            agent.agentPID = pane.agentPID
-            if agent.lastHookAt == nil { agent.cwd = pane.pane.cwd }
-            agent.screen = pane.screen
-
-            let parsed = ScreenParser.parse(pane.screen)
-            agent.screenQuestion = parsed.question
-            let old = agent.state
-            var new = old
-            switch parsed.state {
-            case .needsYou:
-                new = .needsYou
-                agent.needsYouFromHook = false
-                agent.idleStreak = 0
-            case .working:
-                new = .working
-                agent.idleStreak = 0
-            case .idle, .done, .marked:
-                agent.idleStreak += 1
-                // Wait for two quiet polls so a redraw between steps doesn't count as finished.
-                let hookQuiet = agent.lastHookAt.map { now.timeIntervalSince($0) > 2 } ?? true
-                if agent.idleStreak >= 2 && hookQuiet {
-                    if old == .working { new = .done }
-                    if old == .needsYou && !agent.needsYouFromHook { new = .idle }
-                }
-            }
-            if isNew && new == .done { new = .idle }
-            byID[id] = agent
-            if new != old { setState(id, new, at: now) }
-        }
-
-        for (id, agent) in byID where agent.paneID != nil && !seen.contains(id) {
-            byID.removeValue(forKey: id)
-        }
-        // Agents known only from hooks leave when their process exits (the chat was closed),
-        // or after a long silence if we never learned their process.
-        var pruned = false
-        for (id, agent) in byID where agent.paneID == nil {
+        var changed = false
+        for (id, agent) in byID {
             let silence = agent.lastHookAt.map { now.timeIntervalSince($0) } ?? 0
             let gone = agent.agentPID.map { !HostApp.isAlive($0) } ?? false
             if gone && agent.markedUnread {
                 byID[id]?.agentPID = nil
                 byID[id]?.state = .idle
+                changed = true
                 continue
             }
             if gone || silence > 24 * 3600 || (silence > 4 * 3600 && agent.state != .needsYou) {
                 byID.removeValue(forKey: id)
-                pruned = true
+                changed = true
             }
         }
-        if pruned { scheduleSave() }
+        if changed { scheduleSave() }
         publish()
     }
 
@@ -200,30 +130,23 @@ final class AgentStore: ObservableObject {
 
     func ingest(_ event: HookEvent) {
         let stamp = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withTime, .withColonSeparatorInTime])
-        recentEvents.append("\(stamp) \(event.agent) \((event.sessionID ?? event.pane ?? "?").prefix(8)) \(event.name)"
+        recentEvents.append("\(stamp) \(event.agent) \((event.sessionID ?? "?").prefix(8)) \(event.name)"
                             + (event.toolName.map { " \($0)" } ?? "") + (event.notificationType.map { " [\($0)]" } ?? "")
                             + (event.isHeadless ? " (headless, ignored)" : ""))
         if recentEvents.count > 120 { recentEvents.removeFirst(recentEvents.count - 120) }
-        if event.isHeadless { return }
-        let id: String
-        if let pane = event.pane {
-            id = "tmux:\(pane)"
-        } else if let session = event.sessionID {
-            id = "session:\(session)"
-        } else {
-            return
-        }
+        guard !event.isHeadless, let session = event.sessionID else { return }
+        let id = "session:\(session)"
 
         var agent = byID[id] ?? Agent(id: id, kind: AgentKind(rawValue: event.agent) ?? .other, cwd: event.cwd ?? NSHomeDirectory())
-        if let pane = event.pane { agent.paneID = pane }
         if let kind = AgentKind(rawValue: event.agent) { agent.kind = kind }
-        if let session = event.sessionID { agent.sessionID = session }
+        agent.sessionID = session
         if let path = event.transcriptPath { agent.transcriptPath = path }
         if let cwd = event.cwd { agent.cwd = cwd }
-        if agent.paneID == nil, agent.hostApp == nil, let pid = event.pid {
+        if agent.hostApp == nil, let pid = event.pid {
             agent.hostApp = HostApp.resolve(from: pid)
             agent.agentPID = HostApp.agentProcess(from: pid)
         }
+        if agent.appSessionID == nil, agent.hostApp?.isClaudeDesktop == true { prefetchAppSession(id, session: session) }
         agent.lastHookAt = Date()
 
         var new = agent.state
@@ -241,11 +164,9 @@ final class AgentStore: ObservableObject {
         case "PreToolUse":
             if let question = event.askedQuestion {
                 agent.hookQuestion = question
-                agent.needsYouFromHook = true
                 new = .needsYou
             } else if event.toolName == "ExitPlanMode" {
                 agent.hookQuestion = AgentQuestion(text: "Approve the plan?", options: [])
-                agent.needsYouFromHook = true
                 new = .needsYou
             } else if agent.state != .needsYou {
                 new = .working
@@ -254,7 +175,6 @@ final class AgentStore: ObservableObject {
         case "PostToolUse", "PostToolUseFailure":
             agent.hookQuestion = nil
             agent.notice = nil
-            agent.needsYouFromHook = false
             new = .working
         case "Notification":
             let type = event.notificationType ?? ""
@@ -263,35 +183,28 @@ final class AgentStore: ObservableObject {
                 || message.localizedCaseInsensitiveContains("permission") {
                 // Keep a specific ask from PermissionRequest over Claude's generic "needs your permission".
                 if agent.notice == nil { agent.notice = message.isEmpty ? "Waiting for permission" : message }
-                agent.needsYouFromHook = true
                 new = .needsYou
             }
         case "PermissionRequest":
             agent.notice = event.permissionAsk
-            agent.needsYouFromHook = true
             new = .needsYou
         case "Stop", "agent-turn-complete":
             agent.hookQuestion = nil
             agent.notice = nil
-            agent.needsYouFromHook = false
             agent.activity = nil
             if let message = event.lastAssistantMessage { agent.lastMessage = message }
             new = .done
         case "StopFailure":
             agent.activity = nil
             agent.notice = "Stopped with an error" + (event.message.map { ": \($0)" } ?? "")
-            agent.needsYouFromHook = true
             new = .needsYou
         case "Interrupt":
             new = .idle
         case "SessionEnd":
-            if agent.paneID == nil {
-                byID.removeValue(forKey: id)
-                publish()
-                scheduleSave()
-                return
-            }
-            new = .idle
+            byID.removeValue(forKey: id)
+            publish()
+            scheduleSave()
+            return
         default:
             break
         }
@@ -300,7 +213,7 @@ final class AgentStore: ObservableObject {
         byID[id] = agent
         if new != old { setState(id, new, at: Date()) }
         publish()
-        if agent.paneID == nil { scheduleSave() }
+        scheduleSave()
         // Titles appear after the first exchange and get renamed, so check again now and then.
         if agent.title == nil || ["UserPromptSubmit", "Stop"].contains(event.name) { refreshTitle(id) }
     }
@@ -317,7 +230,7 @@ final class AgentStore: ObservableObject {
                     agent.title = title
                     self.byID[id] = agent
                     self.publish()
-                    if agent.paneID == nil { self.scheduleSave() }
+                    self.scheduleSave()
                 }
             }
         }
@@ -331,6 +244,7 @@ final class AgentStore: ObservableObject {
             let id = "session:\(chat.sessionID)"
             var agent = byID[id] ?? {
                 var new = Agent(id: id, kind: .claude, cwd: chat.cwd)
+                new.sessionID = chat.sessionID
                 new.fromMark = true
                 return new
             }()
@@ -341,6 +255,7 @@ final class AgentStore: ObservableObject {
                 agent.dismissedAt = nil
                 changed = true
             }
+            if agent.appSessionID == nil { agent.appSessionID = chat.localID; changed = true }
             if agent.title == nil, let title = chat.title { agent.title = title; changed = true }
             if agent.hostApp == nil, let host = chat.host { agent.hostApp = host; changed = true }
             var needsMessage = false
@@ -368,16 +283,42 @@ final class AgentStore: ObservableObject {
         if changed { publish() }
     }
 
+    // MARK: Notes and snoozes
+
     func setNote(_ id: String, _ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         notes[id] = trimmed.isEmpty ? nil : String(trimmed.prefix(240))
         publish()
-        let snapshot = notes
-        let url = Self.notesURL
-        work.async {
-            guard let data = try? JSONEncoder().encode(snapshot) else { return }
-            try? data.write(to: url, options: .atomic)
+        save(notes, to: Self.notesURL)
+    }
+
+    /// Hides a marked chat until `date`, then brings it back with a nudge and a notification.
+    func snooze(_ id: String, until date: Date) {
+        snoozes[id] = date
+        publish()
+        save(snoozes, to: Self.snoozesURL)
+    }
+
+    func unsnooze(_ id: String) {
+        guard snoozes.removeValue(forKey: id) != nil else { return }
+        publish()
+        save(snoozes, to: Self.snoozesURL)
+    }
+
+    private func wakeSnoozed() {
+        let now = Date()
+        let due = snoozes.filter { $0.value <= now }.map(\.key)
+        guard !due.isEmpty else { return }
+        for id in due {
+            snoozes.removeValue(forKey: id)
+            guard var agent = byID[id] else { continue }
+            agent.lastChange = now
+            agent.dismissedAt = nil
+            byID[id] = agent
         }
+        publish()
+        save(snoozes, to: Self.snoozesURL)
+        for id in due { if let agent = byID[id] { onSnoozeEnded?(agent) } }
     }
 
     /// Marks every finished agent as seen.
@@ -385,9 +326,10 @@ final class AgentStore: ObservableObject {
         for (id, agent) in byID where agent.state == .done {
             byID[id]?.state = .idle
             byID[id]?.lastChange = Date()
-            if agent.paneID == nil { scheduleSave() }
+            _ = agent
         }
         publish()
+        scheduleSave()
     }
 
     // MARK: State changes
@@ -397,7 +339,6 @@ final class AgentStore: ObservableObject {
         agent.state = new
         agent.lastChange = date
         agent.dismissedAt = nil
-        agent.idleStreak = 0
         if new == .working { agent.notice = nil }
         byID[id] = agent
 
@@ -445,105 +386,14 @@ final class AgentStore: ObservableObject {
             let base = list[i].baseName
             seen[base, default: 0] += 1
             list[i].label = counts[base, default: 0] > 1 ? "\(base) \(seen[base]!)" : base
-            byID[list[i].id]?.label = list[i].label
             list[i].note = notes[list[i].id]
-            byID[list[i].id]?.note = list[i].note
+            list[i].snoozedUntil = snoozes[list[i].id]
+            byID[list[i].id] = list[i]
         }
         if list != agents { agents = list }
     }
 
     // MARK: Actions
-
-    func answer(_ id: String, option: AnswerOption) {
-        queue(.key("\(option.number)", label: "option \(option.number), \(option.label)"), to: id)
-    }
-
-    func reply(_ id: String, text: String, onCommit: (() -> Void)? = nil) {
-        queue(.text(text), to: id, onCommit: onCommit)
-    }
-
-    func startAgent(kind: AgentKind, cwd: String, prompt: String, onCommit: (() -> Void)? = nil) {
-        queue(.newAgent(kind: kind, cwd: cwd, prompt: prompt), to: nil, onCommit: onCommit)
-    }
-
-    /// Raw keys go straight through: they're for steering a menu, not answering.
-    func sendKey(_ id: String, _ key: String) {
-        guard let pane = byID[id]?.paneID else { return }
-        work.async { [weak self] in
-            Tmux.sendKeys(pane, [key])
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.poll() } }
-        }
-    }
-
-    /// Every answer waits a moment so Escape can take it back.
-    private func queue(_ payload: SendPayload, to id: String?, onCommit: (() -> Void)? = nil) {
-        if pending != nil { commitPending() }
-        let target = id.flatMap { byID[$0]?.label } ?? "new agent"
-        pending = PendingSend(agentID: id, target: target, payload: payload,
-                              deadline: Date().addingTimeInterval(Self.undoDelay), onCommit: onCommit)
-        let item = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated { self?.commitPending() }
-        }
-        pendingWork = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.undoDelay, execute: item)
-    }
-
-    @discardableResult
-    func undo() -> PendingSend? {
-        pendingWork?.cancel()
-        pendingWork = nil
-        let undone = pending
-        pending = nil
-        return undone
-    }
-
-    func commitPending() {
-        pendingWork?.cancel()
-        pendingWork = nil
-        guard let send = pending else { return }
-        pending = nil
-        send.onCommit?()
-
-        if let id = send.agentID {
-            guard var agent = byID[id], let pane = agent.paneID else {
-                showToast("That agent isn't in tmux, so Switchboard can't type into it.")
-                return
-            }
-            agent.dismissedAt = Date()
-            byID[id] = agent
-            publish()
-            work.async { [weak self] in
-                let ok: Bool
-                switch send.payload {
-                case .key(let key, _): ok = Tmux.sendKeys(pane, [key])
-                case .text(let text): ok = Tmux.sendText(pane, text)
-                case .newAgent: ok = false
-                }
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        if !ok { self?.showToast("Couldn't reach \(send.target). Is its tmux pane still open?") }
-                        self?.poll()
-                    }
-                }
-            }
-        } else if case .newAgent(let kind, let cwd, let prompt) = send.payload {
-            work.async { [weak self] in
-                let result = Result { try Tmux.startAgent(kind: kind, cwd: cwd, prompt: prompt) }
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        switch result {
-                        case .success(let pane):
-                            self?.selectedID = "tmux:\(pane)"
-                            self?.showToast("Started \(kind.displayName) in \(cwd.abbreviatingHome)")
-                        case .failure(let error):
-                            self?.showToast(error.localizedDescription)
-                        }
-                        self?.poll()
-                    }
-                }
-            }
-        }
-    }
 
     /// Clears a card: finished work is marked seen; a question is hidden until something changes.
     func clear(_ id: String) {
@@ -556,7 +406,7 @@ final class AgentStore: ObservableObject {
         }
         byID[id] = agent
         publish()
-        if agent.paneID == nil { scheduleSave() }
+        scheduleSave()
     }
 
     func moveSelection(_ delta: Int, in list: [Agent]) {
@@ -565,35 +415,63 @@ final class AgentStore: ObservableObject {
         selectedID = list[max(0, min(list.count - 1, current + delta))].id
     }
 
-    /// Takes you to the agent: its tmux pane in Terminal, or the app it runs in.
-    func open(_ id: String) {
-        guard let agent = byID[id] else { return }
-        if agent.canReply {
-            openInTerminal(id)
-        } else if let host = agent.hostApp {
-            if !host.activate() { showToast("\(host.name) isn't running anymore.") }
-        } else {
-            showToast("Switch to the terminal this agent is running in.")
+    private var prefetched: Set<String> = []
+
+    /// Finds the Claude app's id for a chat in the background, so a click can open it right away.
+    private func prefetchAppSession(_ id: String, session: String) {
+        guard prefetched.insert(id).inserted else { return }
+        let apps = claudeApps
+        pollQueue.async { [weak self] in
+            guard let localID = apps.localID(forSession: session) else {
+                DispatchQueue.main.async { MainActor.assumeIsolated { _ = self?.prefetched.remove(id) } }
+                return
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.byID[id]?.appSessionID == nil else { return }
+                    self.byID[id]?.appSessionID = localID
+                    self.publish()
+                }
+            }
         }
     }
 
-    func openInTerminal(_ id: String) {
-        guard let agent = byID[id], let pane = agent.paneID, let session = agent.tmuxSession,
-              let command = Tmux.attachCommand(session: session, pane: pane) else {
-            showToast("This agent isn't in tmux. Switch to the terminal it's running in.")
+    /// Debug: find the app's chat id for an agent without opening anything.
+    func debugLookup(_ id: String) {
+        guard let session = byID[id]?.sessionID else { return }
+        let apps = claudeApps
+        pollQueue.async { [weak self] in
+            let localID = apps.localID(forSession: session)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.byID[id]?.appSessionID = localID
+                    self?.publish()
+                }
+            }
+        }
+    }
+
+    /// Takes you to the agent: the exact chat in the Claude app, or the app or terminal it runs in.
+    func open(_ id: String) {
+        guard let agent = byID[id] else { return }
+        guard let host = agent.hostApp else {
+            showToast("Switch to the terminal this agent is running in.")
             return
         }
-        let escaped = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        let source = """
-        tell application "Terminal"
-            activate
-            do script "\(escaped)"
-        end tell
-        """
-        var error: NSDictionary?
-        NSAppleScript(source: source)?.executeAndReturnError(&error)
-        if let error {
-            showToast("Couldn't open Terminal: \(error[NSAppleScript.errorMessage] ?? "permission denied")")
+        guard host.isClaudeDesktop, agent.appSessionID == nil, let session = agent.sessionID else {
+            host.open(chat: agent.appSessionID)
+            return
+        }
+        // Look up the app's id for this chat once (it lives in the app's session files), then open it.
+        let apps = claudeApps
+        pollQueue.async { [weak self] in
+            let localID = apps.localID(forSession: session)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if let localID { self?.byID[id]?.appSessionID = localID }
+                    host.open(chat: localID)
+                }
+            }
         }
     }
 
@@ -620,8 +498,7 @@ final class AgentStore: ObservableObject {
     }
 
     // MARK: Persistence
-    // Agents seen through hooks (desktop apps, plain terminals) are saved so a restart of
-    // Switchboard doesn't forget who's waiting. tmux agents are rediscovered by polling.
+    // Agents are saved so a restart of Switchboard doesn't forget who's waiting.
 
     private static let saveURL = HookInstaller.directory.appendingPathComponent("agents.json")
     private var saveWork: DispatchWorkItem?
@@ -631,6 +508,7 @@ final class AgentStore: ObservableObject {
         var kind: AgentKind
         var cwd: String
         var sessionID: String?
+        var appSessionID: String?
         var transcriptPath: String?
         var hostApp: HostApp?
         var title: String?
@@ -648,42 +526,51 @@ final class AgentStore: ObservableObject {
     private func scheduleSave() {
         saveWork?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated { self?.save() }
+            MainActor.assumeIsolated { self?.saveAgents() }
         }
         saveWork = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: item)
     }
 
-    private func save() {
-        let saved = byID.values.filter { $0.paneID == nil }.map {
-            Saved(id: $0.id, kind: $0.kind, cwd: $0.cwd, sessionID: $0.sessionID, transcriptPath: $0.transcriptPath,
-                  hostApp: $0.hostApp, title: $0.title, agentPID: $0.agentPID, state: $0.state, hookQuestion: $0.hookQuestion,
-                  notice: $0.notice, lastMessage: $0.lastMessage.map { String($0.prefix(4000)) }, task: $0.task,
+    private func saveAgents() {
+        let saved = byID.values.filter { !$0.fromMark }.map {
+            Saved(id: $0.id, kind: $0.kind, cwd: $0.cwd, sessionID: $0.sessionID, appSessionID: $0.appSessionID,
+                  transcriptPath: $0.transcriptPath, hostApp: $0.hostApp, title: $0.title, agentPID: $0.agentPID,
+                  state: $0.state, hookQuestion: $0.hookQuestion, notice: $0.notice,
+                  lastMessage: $0.lastMessage.map { String($0.prefix(4000)) }, task: $0.task,
                   firstSeen: $0.firstSeen, lastChange: $0.lastChange, lastHookAt: $0.lastHookAt)
         }
-        let url = Self.saveURL
+        save(saved, to: Self.saveURL)
+    }
+
+    private func save<T: Encodable>(_ value: T, to url: URL) {
         work.async {
-            guard let data = try? JSONEncoder().encode(saved) else { return }
+            guard let data = try? JSONEncoder().encode(value) else { return }
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? data.write(to: url, options: .atomic)
         }
     }
 
+    private static func load<T: Decodable>(_ url: URL) -> T? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
+    }
+
     private func restore() {
-        guard let data = try? Data(contentsOf: Self.saveURL),
-              let saved = try? JSONDecoder().decode([Saved].self, from: data) else { return }
-        for s in saved {
+        guard let saved: [Saved] = Self.load(Self.saveURL) else { return }
+        // tmux agents from older versions ("tmux:%N") aren't tracked anymore.
+        for s in saved where s.id.hasPrefix("session:") {
             // Skip chats that closed while Switchboard wasn't running.
             if let pid = s.agentPID, !HostApp.isAlive(pid) { continue }
             var agent = Agent(id: s.id, kind: s.kind, cwd: s.cwd)
             agent.sessionID = s.sessionID
+            agent.appSessionID = s.appSessionID
             agent.transcriptPath = s.transcriptPath
             agent.hostApp = s.hostApp
             agent.title = s.title
             agent.agentPID = s.agentPID
             agent.state = s.state
             agent.hookQuestion = s.hookQuestion
-            agent.needsYouFromHook = s.state == .needsYou
             agent.notice = s.notice
             agent.lastMessage = s.lastMessage
             agent.task = s.task.flatMap { Agent.isInjected($0) ? nil : $0 }
@@ -693,32 +580,45 @@ final class AgentStore: ObservableObject {
             byID[s.id] = agent
         }
         publish()
-        for id in byID.keys { refreshTitle(id) }
+        for (id, agent) in byID {
+            refreshTitle(id)
+            if agent.appSessionID == nil, agent.hostApp?.isClaudeDesktop == true, let session = agent.sessionID {
+                prefetchAppSession(id, session: session)
+            }
+        }
     }
 
     // MARK: Debug
+
+    private func debugIndex() -> [String: Any] {
+        guard UserDefaults.standard.bool(forKey: "debugEndpoints") else { return [:] }
+        let sessions = agents.compactMap(\.sessionID)
+        let apps = claudeApps
+        return pollQueue.sync { apps.debugIndex(sessions) }
+    }
 
     func stateJSON() -> Data {
         let list: [[String: Any]] = agents.map { a in
             var d: [String: Any] = [
                 "id": a.id, "label": a.label, "kind": a.kind.rawValue, "state": a.state.rawValue,
-                "cwd": a.cwd, "inInbox": a.inInbox, "canReply": a.canReply,
+                "cwd": a.cwd, "inInbox": a.inInbox,
                 "shown": a.displayState.rawValue, "markedUnread": a.markedUnread,
             ]
-            if let q = a.question {
-                d["question"] = ["text": q.text, "options": q.options.map { ["n": $0.number, "label": $0.label] }]
-            }
+            if let q = a.question { d["question"] = q.text }
             if let n = a.notice { d["notice"] = n }
             if let m = a.lastMessage { d["lastMessage"] = String(m.prefix(400)) }
             if let n = a.note { d["note"] = n }
-            if let p = a.paneID { d["pane"] = p }
+            if let s = a.snoozedUntil { d["snoozedUntil"] = ISO8601DateFormatter().string(from: s) }
+            if let l = a.appSessionID { d["appSessionID"] = l }
+            if let sid = a.sessionID { d["sessionID"] = sid }
             if let h = a.hostApp { d["host"] = h.name; d["hostPid"] = Int(h.pid) }
             return d
         }
-        return (try? JSONSerialization.data(withJSONObject: ["tmuxInstalled": tmuxInstalled, "agents": list,
+        return (try? JSONSerialization.data(withJSONObject: ["agents": list,
                                                              "accessibility": AXIsProcessTrusted(),
                                                              "noteEditing": noteDebug?() ?? [:],
-                                                             "recentEvents": recentEvents],
+                                                             "recentEvents": recentEvents,
+                                                             "index": debugIndex()],
                                             options: [.prettyPrinted, .sortedKeys])) ?? Data()
     }
 }

@@ -1,18 +1,21 @@
 # Switchboard
 
-A Mac app that tells you which coding agents are waiting on you: Claude Code, Codex, OpenCode, Gemini CLI and Amp.
+A Mac app that tells you which coding agents are waiting on you: Claude Code (including chats in the Claude desktop app, across every profile), Codex, and other agents that support hooks.
 
-- **Edge toolbar**: a pill of dots on the edge of every display. Amber pulses when an agent needs you, green means it finished, and a blue spinner means it's working. Idle agents stay out of the way. Hover and it springs open: agents waiting on you are at the top with how long they've waited, working agents show what they're doing right now ("Editing Router.swift"), and each agent from a desktop app carries a tag naming that app (e.g. "Claude Micro"). Click to jump to it, ✓ to mark finished work as seen, and drag anywhere on the open strip to slide it along the edge. It dims when nothing needs you and nudges out when something new does.
-- **Inbox**: the Waiting tab lists every question and finished task. Press `1`–`9` to pick an option, `R` to reply, `E` to clear, `J`/`K` to move. Every answer waits 2 seconds, and `Esc` takes it back.
-- **Talk**: double-tap `⌥` (or press `⌃⌥Space`) to send a request to the right agent, or to start a new one.
-- **Notifications** when an agent asks something or finishes.
+- **Edge tab**: a dark tab flush to the edge of every display, with one tally mark per active agent: warm and longer when it needs you, solid when it finished, breathing while it works. It dims when nothing needs you and nudges out when something new does.
+- **Panel on hover**: the tab grows into light frosted glass. Agents that need you or finished are at the top with how long they've waited; then "Working" (with what each is doing right now) and "Marked unread". Click a chat to jump straight to it in the right Claude app, on whichever desktop it's on. ✓ marks finished work as seen. Drag anywhere on the panel to slide it along the edge.
+- **Marked unread**: chats you mark unread in the Claude app show up here (only while the panel is open). Add a note ("waiting on Haley's docs") with the pencil, or snooze it (1 hour, 3 hours, this evening, tomorrow, next week); it comes back with a nudge and a notification.
+- **Keyboard**: double-tap ⌥ (or ⌃⌥Space) opens the panel. ↑↓ or J/K choose, Return opens the chat, N edits a note, S snoozes, Esc closes.
+- **Inbox**: the full list, with each chat's question or permission ask, your note, and its last reply.
+- **Notifications** when an agent asks something, finishes, or a snooze ends.
 
-There's no menu-bar or Dock icon. Settings (toolbar edge, hooks, Quit) open from the `⋯` on the open strip, a right-click on the strip, or the `⋯` in the Inbox. Opening Switchboard again from Spotlight or Finder brings up the Inbox.
+There's no menu-bar or Dock icon. Settings (toolbar edge, hooks, notifications, Open at login, Quit) open from the `⋯` on the panel, a right-click on it, or the `⋯` in the Inbox. Opening Switchboard again from Spotlight or Finder brings up the Inbox.
 
 ## Requirements
 
 - macOS 14 or later, Xcode command-line tools (Swift 5.10+)
-- tmux: `brew install tmux`
+- Accessibility permission (System Settings → Privacy & Security → Device Control and Data Access) so a click can switch to the chat's desktop, and for double-tap ⌥
+- The first time you click a Claude chat, macOS asks to let Switchboard control Claude; that's what opens the exact chat
 
 ## Build and run
 
@@ -25,14 +28,13 @@ There's no menu-bar or Dock icon. Settings (toolbar edge, hooks, Quit) open from
 
 | Piece | How |
 |---|---|
-| Finding agents | Every 1.5 s it lists tmux panes and walks each pane's process tree for `claude`, `codex`, `opencode`, `gemini` or `amp`. |
-| Status | Reads the pane's screen. "esc to interrupt" means working. A numbered menu with a `❯`/`›` cursor at the bottom means it needs you. Going quiet after working means done. |
-| Answering | `tmux send-keys` into the agent's pane. Multi-line replies use bracketed paste. |
-| Hooks (optional) | **Connect hooks** in the menu adds `~/.switchboard/switchboard-hook` to `~/.claude/settings.json` and `~/.codex/hooks.json` (a backup of each is saved next to it). Hooks report questions (including `AskUserQuestion` options), permission prompts and finished turns instantly, and also surface agents that aren't in tmux (read-only). |
-| Desktop apps | Each hook event carries its process ID. Switchboard walks up to the app it runs in (Claude, a second Claude profile, Codex, Terminal…), tags the agent with it, brings that exact copy forward on click, and drops the agent when its process exits. Headless runs (`claude -p`, Agent SDK scripts) are ignored. Agents seen this way are saved to `~/.switchboard/agents.json` so they survive a restart. |
-| New agents | Opened in a window of the `agents` tmux session, typed into your login shell. **Open in Terminal** attaches to it. |
+| Agents | **Connect hooks** adds `~/.switchboard/switchboard-hook` to `~/.claude/settings.json` and `~/.codex/hooks.json` (a backup of each is saved next to it). Hooks report prompts, tool use, permission prompts, questions and finished turns to `127.0.0.1:47821`. Headless runs (`claude -p`, Agent SDK scripts) are ignored. |
+| Which app | Each event carries its process ID. Switchboard walks up to the app it runs in (Claude, a second Claude profile, a terminal), tags the chat with it, and drops the chat when its process exits. |
+| Opening a chat | The Claude app's id for each chat comes from its session files; a click sends `claude://claude.ai/epitaxy/<id>` to that exact copy of the app as an Apple Event (both copies share a bundle ID, so `open` can't pick), then presses the app's Dock icon so you land on the right desktop. |
+| Marked unread | Read-only from each Claude profile's web storage (`epitaxy-unread-v1`). Notes and snoozes live in `~/.switchboard/notes.json` and `snoozes.json`. |
+| Restarts | Agents are saved to `~/.switchboard/agents.json` and restored. |
 
-The hook server listens on `127.0.0.1:47821` only. `GET /state` returns the current agents as JSON.
+`GET 127.0.0.1:47821/state` returns the current agents as JSON.
 
 ## Command line
 
@@ -45,11 +47,7 @@ The hook server listens on `127.0.0.1:47821` only. `GET /state` returns the curr
 ## Settings
 
 ```sh
-# Custom launch command per agent type
-defaults write local.switchboard.app launchCommand.claude "claude --model opus"
-defaults write local.switchboard.app launchCommand.codex "codex --full-auto"
-
-# Test-only endpoints (POST /debug/answer|reply|start|undo|clear|inbox|open|talk|expand|drag|mouse|menu|menuclose)
+# Test-only endpoints (POST /debug/clear|inbox|open|lookup|keyboard|snooze|note|editnote|type|expand|drag|mouse|menu|menuclose)
 defaults write local.switchboard.app debugEndpoints -bool YES
 ```
 

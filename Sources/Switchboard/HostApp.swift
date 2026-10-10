@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import Darwin
 
 /// The app an agent runs inside: a desktop app like Claude or Codex, or a terminal like Terminal or Ghostty.
@@ -16,6 +17,41 @@ struct HostApp: Equatable, Codable {
             i == 0 ? String(word) : word.prefix(1).uppercased() + word.dropFirst()
         }
         return words.joined(separator: " ")
+    }
+
+    /// The running copy this refers to: by process id, or by bundle location if it restarted.
+    private var running: NSRunningApplication? {
+        NSRunningApplication(processIdentifier: pid).flatMap { $0.isTerminated ? nil : $0 }
+            ?? NSWorkspace.shared.runningApplications.first { $0.bundleURL?.path == bundlePath }
+    }
+
+    var isClaudeDesktop: Bool { running?.bundleIdentifier == "com.anthropic.claudefordesktop" }
+
+    /// Opens a specific chat in this exact copy of the Claude app (`chat` is its "local_…" id),
+    /// then brings the app forward on its desktop. Without a chat id it just brings the app forward.
+    @MainActor
+    @discardableResult
+    func open(chat localID: String?) -> Bool {
+        if let localID, isClaudeDesktop, let url = URL(string: "claude://claude.ai/epitaxy/\(localID)") {
+            let pid = running?.processIdentifier ?? self.pid
+            DispatchQueue.global(qos: .userInitiated).async { Self.sendOpenURL(url, to: pid) }
+        }
+        return activate()
+    }
+
+    /// Both Claude copies answer claude:// links, so `open` would pick one at random; instead the link
+    /// goes to one process by id as a "get URL" Apple Event. macOS asks once for permission to let
+    /// Switchboard control Claude; until then (or if declined) the click just brings the app forward.
+    private static func sendOpenURL(_ url: URL, to pid: pid_t) {
+        let getURL: FourCharCode = 0x4755_524C  // 'GURL', class and id of the "open this URL" event
+        let target = NSAppleEventDescriptor(processIdentifier: pid)
+        guard let address = target.aeDesc,
+              AEDeterminePermissionToAutomateTarget(address, getURL, getURL, true) == noErr else { return }
+        let event = NSAppleEventDescriptor(eventClass: getURL, eventID: getURL, targetDescriptor: target,
+                                           returnID: AEReturnID(kAutoGenerateReturnID),
+                                           transactionID: AETransactionID(kAnyTransactionID))
+        event.setParam(NSAppleEventDescriptor(string: url.absoluteString), forKeyword: AEKeyword(keyDirectObject))
+        _ = try? event.sendEvent(options: [.noReply], timeout: 3)
     }
 
     /// Brings this exact app instance to the front, on whichever desktop its window is.
@@ -35,8 +71,6 @@ struct HostApp: Equatable, Codable {
 
     @MainActor
     private func activateByPID() -> Bool {
-        let running = NSRunningApplication(processIdentifier: pid).flatMap { $0.isTerminated ? nil : $0 }
-            ?? NSWorkspace.shared.runningApplications.first { $0.bundleURL?.path == bundlePath }
         guard let app = running else { return false }
         // Never activate Switchboard itself here: after a real click on the strip macOS grants that
         // request a moment later, and it would land on top of the app we just brought forward.

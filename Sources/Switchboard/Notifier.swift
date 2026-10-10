@@ -49,6 +49,19 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         UNUserNotificationCenter.current().add(request)
     }
 
+    /// A snoozed chat is back.
+    func postSnoozeEnded(_ agent: Agent) {
+        guard enabled else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "\(agent.label) is back"
+        content.body = agent.note ?? "You snoozed this chat. It's on the strip again."
+        content.sound = .default
+        content.userInfo = ["agent": agent.id]
+        content.threadIdentifier = agent.id
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: "\(agent.id)-snooze-\(Date().timeIntervalSince1970)", content: content, trigger: nil))
+    }
+
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
                                             didReceive response: UNNotificationResponse,
                                             withCompletionHandler completionHandler: @escaping () -> Void) {
