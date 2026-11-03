@@ -9,9 +9,12 @@ import Darwin
 struct HostApp: Equatable, Codable {
     let pid: pid_t
     let bundlePath: String
+    var bundleID: String? = nil
 
     /// "Claude micro.app" → "Claude Micro". Later words are capitalised; the first is left alone ("iTerm").
+    /// The Codex desktop app ships as ChatGPT.app, so it's named by its bundle id instead.
     var name: String {
+        if isCodexDesktop { return "Codex" }
         let base = ((bundlePath as NSString).lastPathComponent as NSString).deletingPathExtension
         let words = base.split(separator: " ").enumerated().map { i, word in
             i == 0 ? String(word) : word.prefix(1).uppercased() + word.dropFirst()
@@ -25,7 +28,16 @@ struct HostApp: Equatable, Codable {
             ?? NSWorkspace.shared.runningApplications.first { $0.bundleURL?.path == bundlePath }
     }
 
-    var isClaudeDesktop: Bool { running?.bundleIdentifier == "com.anthropic.claudefordesktop" }
+    var isClaudeDesktop: Bool { (bundleID ?? running?.bundleIdentifier) == "com.anthropic.claudefordesktop" }
+    var isCodexDesktop: Bool { (bundleID ?? running?.bundleIdentifier) == "com.openai.codex" }
+
+    /// Opens a Codex thread by its id (the session id hooks report), then brings Codex forward.
+    @MainActor
+    @discardableResult
+    func open(codexThread id: String?) -> Bool {
+        if let id, let url = URL(string: "codex://threads/\(id)") { NSWorkspace.shared.open(url) }
+        return activate()
+    }
 
     /// Opens a specific chat in this exact copy of the Claude app (`chat` is its "local_…" id),
     /// then brings the app forward on its desktop. Without a chat id it just brings the app forward.
@@ -62,6 +74,30 @@ struct HostApp: Equatable, Codable {
         pressDockIcon() || activateByPID()
     }
 
+    /// Chooses an item from this app's menu bar, e.g. View → Reload, without bringing it forward.
+    /// The item is found by title, or by its ⌘ key when the menus are in another language.
+    /// Needs Accessibility; false when that's missing or the item isn't there.
+    @MainActor
+    func chooseMenuItem(_ menuTitle: String, _ itemTitle: String, commandKey: String) -> Bool {
+        guard AXIsProcessTrusted(), let app = running else { return false }
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        guard let bar: AXUIElement = Dock.attribute(element, kAXMenuBarAttribute) else { return false }
+        func press(_ item: AXUIElement) -> Bool { AXUIElementPerformAction(item, kAXPressAction as CFString) == .success }
+        var byKey: AXUIElement?
+        for barItem in (Dock.attribute(bar, kAXChildrenAttribute) as [AXUIElement]?) ?? [] {
+            let inMenu = (Dock.attribute(barItem, kAXTitleAttribute) as String?) == menuTitle
+            let menus: [AXUIElement] = Dock.attribute(barItem, kAXChildrenAttribute) ?? []
+            for item in menus.flatMap({ (Dock.attribute($0, kAXChildrenAttribute) as [AXUIElement]?) ?? [] }) {
+                if inMenu, (Dock.attribute(item, kAXTitleAttribute) as String?) == itemTitle { return press(item) }
+                if byKey == nil, (Dock.attribute(item, kAXMenuItemCmdCharAttribute) as String?) == commandKey,
+                   (Dock.attribute(item, kAXMenuItemCmdModifiersAttribute) as Int?) == 0 {
+                    byKey = item  // ⌘ alone
+                }
+            }
+        }
+        return byKey.map(press) ?? false
+    }
+
     /// Presses the Dock icon whose app bundle is this exact copy, the same as clicking it.
     @MainActor
     private func pressDockIcon() -> Bool {
@@ -94,7 +130,7 @@ struct HostApp: Equatable, Codable {
         var depth = 0
         while let p = current, depth < 32 {
             if let path = executablePath(p), let bundle = outerBundle(of: path) {
-                found = HostApp(pid: p, bundlePath: bundle)
+                found = HostApp(pid: p, bundlePath: bundle, bundleID: Bundle(path: bundle)?.bundleIdentifier)
             }
             current = parent(of: p)
             depth += 1
@@ -174,7 +210,7 @@ enum Dock {
         URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
     }
 
-    private static func attribute<T>(_ element: AXUIElement, _ name: String) -> T? {
+    static func attribute<T>(_ element: AXUIElement, _ name: String) -> T? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
         return value as? T

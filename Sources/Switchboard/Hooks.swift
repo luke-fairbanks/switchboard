@@ -24,6 +24,12 @@ struct HookEvent {
     /// Scripted runs (claude -p, Agent SDK) finish on their own and never wait on anyone.
     var isHeadless: Bool { entrypoint?.hasPrefix("sdk") ?? false }
 
+    /// The event says outright that there's no transcript. Codex runs short background threads of its
+    /// own through the same hooks (next-message suggestions, safety checks); they're never saved, so
+    /// they come with `"transcript_path": null`. Real chats always have one.
+    var hasNoTranscript = false
+    var isCodexBackgroundRun: Bool { agent == "codex" && hasNoTranscript }
+
     init?(headers: [String: String], body: Data) {
         guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return nil }
         func string(_ keys: String...) -> String? {
@@ -36,6 +42,7 @@ struct HookEvent {
         sessionID = string("session_id", "thread_id", "thread-id", "conversation_id")
         cwd = string("cwd")
         transcriptPath = string("transcript_path", "rollout_path")
+        hasNoTranscript = obj.keys.contains("transcript_path") && transcriptPath == nil
         toolName = string("tool_name")
         toolInput = obj["tool_input"] as? [String: Any]
         message = string("message")
@@ -260,8 +267,8 @@ enum HookInstaller {
     static let claudeEvents = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
                                "PostToolUseFailure", "PermissionRequest", "Notification", "Stop",
                                "StopFailure", "SessionEnd"]
-    static let codexEvents = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest",
-                              "Stop", "SessionEnd"]
+    static let codexEvents = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest",
+                              "Stop", "Interrupt", "SessionEnd"]
     static let toolEvents: Set<String> = ["PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest"]
 
     static let script = """

@@ -49,6 +49,31 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         UNUserNotificationCenter.current().add(request)
     }
 
+    /// An agent has been waiting on you a while.
+    func postStillWaiting(_ agent: Agent) {
+        guard enabled, Self.notifyNeedsYou, !shouldSuppress() else { return }
+        let content = UNMutableNotificationContent()
+        let name = agent.hostApp.map { "\(agent.label) in \($0.name)" } ?? agent.label
+        content.title = "\(name) is still waiting"
+        let waited = Self.duration(Date().timeIntervalSince(agent.lastChange))
+        content.body = "\(waited): " + (agent.question?.text ?? agent.notice ?? "Waiting for your answer")
+        content.sound = .default
+        content.userInfo = ["agent": agent.id]
+        content.threadIdentifier = agent.id
+        // Replaces the first "needs you" notification instead of piling up.
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: "\(agent.id)-needsYou", content: content, trigger: nil))
+    }
+
+    /// "12 minutes", "1 hour 5 minutes".
+    static func duration(_ seconds: TimeInterval) -> String {
+        let minutes = max(1, Int(seconds) / 60)
+        let (h, m) = (minutes / 60, minutes % 60)
+        func unit(_ n: Int, _ word: String) -> String { "\(n) \(word)\(n == 1 ? "" : "s")" }
+        if h == 0 { return unit(m, "minute") }
+        return m == 0 ? unit(h, "hour") : unit(h, "hour") + " " + unit(m, "minute")
+    }
+
     /// A snoozed chat is back.
     func postSnoozeEnded(_ agent: Agent) {
         guard enabled else { return }

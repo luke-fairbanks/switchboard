@@ -81,7 +81,7 @@ struct Agent: Identifiable, Equatable {
     var markedUnread = false
     /// Your note on it, e.g. what you're waiting on.
     var note: String?
-    /// While snoozed, a marked chat stays out of the strip until this time.
+    /// While snoozed, the chat stays out of the strip until this time (or until it needs you or finishes).
     var snoozedUntil: Date?
     /// Known only because it's marked unread (its process isn't running).
     var fromMark = false
@@ -89,6 +89,8 @@ struct Agent: Identifiable, Equatable {
     var task: String?
     /// What it's doing right now, e.g. "Editing Router.swift".
     var activity: String?
+    /// The turn running now is a Codex automation's scheduled check-in, not something you asked for.
+    var inHeartbeat = false
 
     var firstSeen = Date()
     var lastChange = Date()
@@ -120,9 +122,9 @@ struct Agent: Identifiable, Equatable {
         switch displayState {
         case .marked: return note ?? lastMessage.map(Agent.firstLine) ?? "Marked unread"
         case .needsYou: return question?.text ?? notice ?? "Waiting for you"
-        case .done: return lastMessage.map(Agent.firstLine) ?? "Finished"
+        case .done: return note ?? lastMessage.map(Agent.firstLine) ?? "Finished"
         case .working: return activity ?? task ?? "Working…"
-        case .idle: return lastMessage.map(Agent.firstLine) ?? "Idle"
+        case .idle: return note ?? lastMessage.map(Agent.firstLine) ?? "Idle"
         }
     }
 
@@ -141,6 +143,32 @@ struct Agent: Identifiable, Equatable {
             .replacingOccurrences(of: #"\*\*|__|`"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"\[([^\]]+)\]\([^)]*\)"#, with: "$1", options: .regularExpression)
             .trimmingCharacters(in: .whitespaces)
+    }
+}
+
+/// A Codex automation's scheduled check-in. It runs as a turn in a chat: the prompt starts with
+/// "<heartbeat>", and the reply says whether it's worth telling you about:
+/// `<heartbeat> <automation_id>…</automation_id> <decision>DONT_NOTIFY</decision> <message>…</message>`
+struct Heartbeat: Equatable {
+    var notify: Bool
+    var message: String?
+
+    static func isHeartbeat(_ text: String) -> Bool {
+        text.drop { $0.isWhitespace }.hasPrefix("<heartbeat>")
+    }
+
+    init?(reply: String) {
+        guard Self.isHeartbeat(reply) else { return nil }
+        // Only an explicit "don't notify" stays quiet.
+        notify = Self.tag("decision", in: reply)?.uppercased() != "DONT_NOTIFY"
+        message = Self.tag("message", in: reply)
+    }
+
+    private static func tag(_ name: String, in text: String) -> String? {
+        guard let open = text.range(of: "<\(name)>"),
+              let close = text.range(of: "</\(name)>", range: open.upperBound..<text.endIndex) else { return nil }
+        let value = text[open.upperBound..<close.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
     }
 }
 

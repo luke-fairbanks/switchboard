@@ -104,7 +104,8 @@ enum EdgeMetrics {
 /// Which agents the strip lists, and in what order, given how many rows fit on the display.
 /// Shared by the view and the keyboard so both agree on what's on screen.
 struct StripLayout {
-    /// What the closed tab shows: agents that need you, finished, or are working. Idle ones stay out.
+    /// What the closed tab shows: agents that need you, finished, or are working. Idle and snoozed
+    /// ones stay out.
     let active: [Agent]
     /// Active agents that fit; when they don't all fit, the last slot becomes "+N more".
     let rows: [Agent]
@@ -115,7 +116,7 @@ struct StripLayout {
 
     @MainActor
     init(store: AgentStore, maxRows: Int) {
-        active = store.byPriority.filter { ![.idle, .marked].contains($0.displayState) }
+        active = store.byPriority.filter { ![.idle, .marked].contains($0.displayState) && !$0.isSnoozed }
         let allMarked = store.agents.filter { $0.displayState == .marked && !$0.isSnoozed }
             .sorted { $0.lastChange > $1.lastChange }
         rows = active.count > maxRows ? Array(active.prefix(maxRows - 1)) : active
@@ -189,6 +190,7 @@ final class EdgeToolbarController {
     private(set) var onLeft = UserDefaults.standard.bool(forKey: "toolbarOnLeft")
     private(set) var isVisible = false
     private let store: AgentStore
+    private let handoff: Handoff
     private let onSelect: (String) -> Void
     private let menu: () -> NSMenu
     private let openAll: () -> Void
@@ -209,9 +211,10 @@ final class EdgeToolbarController {
     private var waitingCount = 0
     private var forceExpanded = false
 
-    init(store: AgentStore, onSelect: @escaping (String) -> Void, menu: @escaping () -> NSMenu,
+    init(store: AgentStore, handoff: Handoff, onSelect: @escaping (String) -> Void, menu: @escaping () -> NSMenu,
          openAll: @escaping () -> Void) {
         self.store = store
+        self.handoff = handoff
         self.onSelect = onSelect
         self.menu = menu
         self.openAll = openAll
@@ -322,12 +325,12 @@ final class EdgeToolbarController {
 
     private func agentsChanged(_ agents: [Agent]) {
         // Marked-unread chats are reminders, not alerts: they don't nudge.
-        let waiting = agents.filter { $0.displayState == .needsYou || $0.displayState == .done }.count
+        let waiting = agents.filter { ($0.displayState == .needsYou || $0.displayState == .done) && !$0.isSnoozed }.count
         if waiting > waitingCount { strips.values.forEach { $0.model.nudge += 1 } }
         waitingCount = waiting
-        let active = agents.filter { ![.idle, .marked].contains($0.displayState) }.count
+        let active = agents.filter { ![.idle, .marked].contains($0.displayState) && !$0.isSnoozed }.count
         let marked = agents.filter { $0.displayState == .marked && !$0.isSnoozed }.count
-        let sections = (agents.contains { $0.displayState == .working } ? 1 : 0) + (marked > 0 ? 1 : 0)
+        let sections = (agents.contains { $0.displayState == .working && !$0.isSnoozed } ? 1 : 0) + (marked > 0 ? 1 : 0)
         if active != activeCount || marked != markedCount || sections != sectionCount {
             (activeCount, markedCount, sectionCount) = (active, marked, sections)
             layoutAll()
@@ -363,12 +366,13 @@ final class EdgeToolbarController {
         panel.isMovable = false
         panel.isReleasedWhenClosed = false
         panel.ignoresMouseEvents = true
-        let view = EdgeToolbarView(store: store, model: model, onSelect: onSelect,
+        let view = EdgeToolbarView(store: store, handoff: handoff, model: model, onSelect: onSelect,
                                    onMenu: { [weak self] in self?.showMenu() },
                                    onMore: openAll,
                                    onEditNote: { [weak self] agentID in self?.beginNote(agentID, display: id) },
                                    onFinishNote: { [weak self] save in self?.endNote(display: id, save: save) },
-                                   onSnooze: { [weak self] agentID in self?.showSnoozeMenu(agentID, display: id) })
+                                   onSnooze: { [weak self] agentID in self?.showSnoozeMenu(agentID, display: id) },
+                                   onHandoff: { [weak self] agentID in self?.handOff(agentID, display: id) })
         let host = FirstClickHostingView(rootView: view)
         host.onRightClick = { [weak self] in self?.showMenu() }
         host.canDrag = { [weak self, weak model] point in
@@ -394,7 +398,8 @@ final class EdgeToolbarController {
     private var keyMonitor: Any?
 
     /// Double-tap ⌥: opens the strip on the display with the pointer, for the keyboard.
-    /// ↑↓ (or J/K) choose, Return opens the chat, N edits a note, S snoozes, Esc closes.
+    /// ↑↓ (or J/K) choose, Return opens the chat, N edits a note, S snoozes, E marks finished work
+    /// as seen, C continues a Claude chat in another Claude profile, Esc closes.
     func toggleKeyboard() {
         if let open = strips.values.first(where: { $0.model.keyboard }) {
             endKeyboard(open)
@@ -465,11 +470,19 @@ final class EdgeToolbarController {
         case "j": move(1)
         case "k": move(-1)
         case "n":
-            guard let selected, selected.displayState == .marked else { return true }
+            guard let selected else { return true }
             beginNote(selected.id, display: strip.id)
         case "s":
-            guard let selected, selected.displayState == .marked else { return true }
+            guard let selected else { return true }
             showSnoozeMenu(selected.id, display: strip.id)
+        case "e":
+            guard let selected, selected.displayState == .done else { return true }
+            move(1)
+            store.clear(selected.id)
+        case "c":
+            guard let selected, !handoff.targets(for: selected).isEmpty else { return true }
+            endKeyboard(strip)
+            handOff(selected.id, display: strip.id)
         default: return false
         }
         return true
@@ -477,7 +490,8 @@ final class EdgeToolbarController {
 
     // MARK: Snooze
 
-    /// Hides a marked chat until a time you pick; it comes back with a nudge and a notification.
+    /// Hides a chat until a time you pick; it comes back with a nudge and a notification, or sooner
+    /// if it needs you or finishes.
     func showSnoozeMenu(_ agentID: String, display: CGDirectDisplayID) {
         let menu = NSMenu()
         menu.addItem(NSMenuItem.sectionHeader(title: "Bring it back"))
@@ -486,7 +500,17 @@ final class EdgeToolbarController {
                 MainActor.assumeIsolated { self?.store.snooze(agentID, until: date) }
             })
         }
-        // From the keyboard the pointer may be anywhere, so open the menu over the strip.
+        if store.agent(agentID)?.displayState != .marked {
+            menu.addItem(.separator())
+            let footnote = NSMenuItem(title: "Sooner if it needs you or finishes", action: nil, keyEquivalent: "")
+            footnote.isEnabled = false
+            menu.addItem(footnote)
+        }
+        popUp(menu, on: display)
+    }
+
+    /// From the keyboard the pointer may be anywhere, so a row's menu opens over the strip.
+    private func popUp(_ menu: NSMenu, on display: CGDirectDisplayID) {
         var point = NSEvent.mouseLocation
         if let panel = strips[display]?.panel, !panel.frame.contains(point) {
             point = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
@@ -494,6 +518,28 @@ final class EdgeToolbarController {
         menuOpen = true
         menu.popUp(positioning: nil, at: point, in: nil)
         menuOpen = false
+    }
+
+    // MARK: Continue in another Claude profile
+
+    /// Moves a Claude chat to another profile's app (another account) and opens it there; with
+    /// several other profiles, asks which.
+    func handOff(_ agentID: String, display: CGDirectDisplayID) {
+        guard let agent = store.agent(agentID) else { return }
+        let targets = handoff.targets(for: agent)
+        if targets.count == 1 {
+            handoff.continueChat(agentID, in: targets[0])
+            return
+        }
+        guard !targets.isEmpty else { return }
+        let menu = NSMenu()
+        menu.addItem(NSMenuItem.sectionHeader(title: "Continue in"))
+        for target in targets {
+            menu.addItem(ClosureMenuItem(title: target.name) { [weak self] in
+                MainActor.assumeIsolated { self?.handoff.continueChat(agentID, in: target) }
+            })
+        }
+        popUp(menu, on: display)
     }
 
     static func snoozeChoices(now: Date = Date()) -> [(String, Date)] {
@@ -722,6 +768,7 @@ enum StripPalette {
 
 struct EdgeToolbarView: View {
     @ObservedObject var store: AgentStore
+    @ObservedObject var handoff: Handoff
     @ObservedObject var model: EdgeToolbarModel
     let onSelect: (String) -> Void
     let onMenu: () -> Void
@@ -729,17 +776,18 @@ struct EdgeToolbarView: View {
     let onEditNote: (String) -> Void
     let onFinishNote: (Bool) -> Void
     let onSnooze: (String) -> Void
+    let onHandoff: (String) -> Void
     @State private var nudgeOffset: CGFloat = 0
     @State private var menuHover = false
 
     private var expanded: Bool { model.expanded }
     private var layout: StripLayout { StripLayout(store: store, maxRows: model.maxRows) }
     private var agents: [Agent] { layout.active }
-    private var idle: Int { store.agents.filter { $0.displayState == .idle }.count }
+    private var idle: Int { store.agents.filter { $0.displayState == .idle && !$0.isSnoozed }.count }
     private var needsYou: Int { agents.filter { $0.displayState == .needsYou }.count }
     private var finished: Int { agents.filter { $0.displayState == .done }.count }
     private var marked: Int { store.agents.filter { $0.displayState == .marked && !$0.isSnoozed }.count }
-    private var snoozed: Int { store.agents.filter { $0.displayState == .marked && $0.isSnoozed }.count }
+    private var snoozed: Int { store.agents.filter(\.isSnoozed).count }
     private var working: Int { agents.filter { $0.displayState == .working }.count }
     private var wantsAttention: Bool { needsYou + finished > 0 }
 
@@ -776,18 +824,14 @@ struct EdgeToolbarView: View {
                             action: {}, clear: nil)
                 }
                 ForEach(layout.waiting) { agent in
-                    EdgeRow(agent: agent, expanded: expanded, onLeft: model.onLeft, now: context.date,
-                            selected: isSelected(agent),
-                            action: { onSelect(agent.id) },
-                            clear: agent.displayState == .done ? { store.clear(agent.id) } : nil)
+                    row(agent, now: context.date,
+                        clear: agent.displayState == .done ? { store.clear(agent.id) } : nil)
                 }
                 if !layout.working.isEmpty {
                     SectionLabel(title: "Working", expanded: expanded, onLeft: model.onLeft)
                 }
                 ForEach(layout.working) { agent in
-                    EdgeRow(agent: agent, expanded: expanded, onLeft: model.onLeft, now: context.date,
-                            selected: isSelected(agent),
-                            action: { onSelect(agent.id) }, clear: nil)
+                    row(agent, now: context.date)
                 }
                 if layout.hidden > 0 {
                     MoreRow(count: layout.hidden, expanded: expanded, onLeft: model.onLeft, action: onMore)
@@ -796,12 +840,7 @@ struct EdgeToolbarView: View {
                     SectionLabel(title: "Marked unread", expanded: expanded, onLeft: model.onLeft)
                 }
                 ForEach(layout.marked) { agent in
-                    EdgeRow(agent: agent, expanded: expanded, onLeft: model.onLeft, now: context.date,
-                            selected: isSelected(agent), compactHidden: true,
-                            noteEditing: model.editingID == agent.id, draft: $model.draft,
-                            onEditNote: { onEditNote(agent.id) }, onFinishNote: onFinishNote,
-                            onSnooze: { onSnooze(agent.id) },
-                            action: { onSelect(agent.id) }, clear: nil)
+                    row(agent, now: context.date, compactHidden: true)
                 }
                 if layout.hiddenMarked > 0 {
                     MoreRow(count: layout.hiddenMarked, expanded: expanded, onLeft: model.onLeft, compactHidden: true,
@@ -824,6 +863,20 @@ struct EdgeToolbarView: View {
         .animation(EdgeMetrics.expand, value: expanded)
         .animation(.spring(response: 0.45, dampingFraction: 0.82), value: layout.ordered.map(\.id))
         .animation(.easeInOut(duration: 0.35), value: wantsAttention)
+    }
+
+    /// Every row can take a note and be snoozed; finished ones can also be marked seen, and Claude
+    /// app chats can continue in another Claude profile.
+    private func row(_ agent: Agent, now: Date, compactHidden: Bool = false, clear: (() -> Void)? = nil) -> EdgeRow {
+        let targets = handoff.targets(for: agent)
+        return EdgeRow(agent: agent, expanded: expanded, onLeft: model.onLeft, now: now,
+                       selected: isSelected(agent), compactHidden: compactHidden,
+                       noteEditing: model.editingID == agent.id, draft: $model.draft,
+                       onEditNote: { onEditNote(agent.id) }, onFinishNote: onFinishNote,
+                       onSnooze: { onSnooze(agent.id) },
+                       onHandoff: targets.isEmpty ? nil : { onHandoff(agent.id) },
+                       handoffHelp: Handoff.label(targets),
+                       action: { onSelect(agent.id) }, clear: clear)
     }
 
     /// Closed: a dark tab. Open: light frosted glass. The two cross-fade as the tab grows.
@@ -885,10 +938,15 @@ struct EdgeToolbarView: View {
         .animation(expanded ? .easeOut(duration: 0.22).delay(0.07) : .easeOut(duration: 0.1), value: expanded)
     }
 
-    /// Keys that apply to the chosen row; notes and snooze are for marked chats.
+    /// Keys that apply to the chosen row.
     private var keyboardHint: String {
-        let chosen = store.agents.first { $0.id == model.selection }
-        return chosen?.displayState == .marked ? "return opens · N note · S snooze · esc" : "↑↓ choose · return opens · esc closes"
+        let selected = store.agents.first { $0.id == model.selection }
+        let movable = selected.map { !handoff.targets(for: $0).isEmpty } ?? false
+        switch selected?.displayState {
+        case nil: return "↑↓ choose · return opens · esc closes"
+        case .done: return movable ? "return opens · E seen · N note · C move" : "return opens · E seen · N note · S snooze"
+        default: return movable ? "return opens · N note · S snooze · C move" : "return opens · N note · S snooze · esc"
+        }
     }
 
     private var headline: String {
@@ -955,12 +1013,15 @@ struct EdgeRow: View {
     var placeholderSymbol = "moon"
     /// Takes no space on the closed tab (marked-unread chats).
     var compactHidden = false
-    /// Notes on marked-unread chats: what you're waiting on.
+    /// Your note on the chat: what you're waiting on.
     var noteEditing = false
     var draft: Binding<String>?
     var onEditNote: (() -> Void)?
     var onFinishNote: ((Bool) -> Void)?
     var onSnooze: (() -> Void)?
+    /// Continues the chat in another Claude profile; nil when there's nowhere to move it.
+    var onHandoff: (() -> Void)?
+    var handoffHelp = ""
     let action: () -> Void
     /// Marks finished work as seen; shown in place of the wait time while hovering.
     let clear: (() -> Void)?
@@ -1057,19 +1118,26 @@ struct EdgeRow: View {
                     .onSubmit { onFinishNote?(true) }
                     .onExitCommand { onFinishNote?(false) }
                     .onAppear { DispatchQueue.main.async { noteFocused = true } }
-            } else if state == .marked, let note = agent?.note {
-                Image(systemName: "note.text")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(StripPalette.secondary)
+            } else if let note = agent?.note, [.marked, .done, .idle].contains(state) {
+                // Nothing live to say: your note is the most useful line.
+                noteIcon
                 Text(note)
                     .font(.system(size: 11.5))
                     .foregroundStyle(StripPalette.ink2)
             } else {
+                // A live question or activity wins; the icon says a note is there.
+                if agent?.note != nil { noteIcon.help(agent?.note ?? "") }
                 Text(subtitle)
                     .font(.system(size: 11.5))
                     .foregroundStyle(StripPalette.secondary)
             }
         }
+    }
+
+    private var noteIcon: some View {
+        Image(systemName: "note.text")
+            .font(.system(size: 9.5, weight: .semibold))
+            .foregroundStyle(StripPalette.secondary)
     }
 
     @ViewBuilder
@@ -1080,18 +1148,23 @@ struct EdgeRow: View {
                 Text("save").font(.system(size: 10, weight: .medium))
             }
             .foregroundStyle(StripPalette.tertiary)
-        } else if let onEditNote, showsActions {
+        } else if showsActions, agent != nil, onEditNote != nil || clear != nil {
             HStack(spacing: 6) {
+                if let onHandoff {
+                    CircleButton(symbol: "arrow.triangle.swap", action: onHandoff).help(handoffHelp)
+                }
                 if let onSnooze {
                     CircleButton(symbol: "moon.zzz", action: onSnooze).help("Snooze")
                 }
-                CircleButton(symbol: agent?.note == nil ? "square.and.pencil" : "pencil", action: onEditNote)
-                    .help(agent?.note == nil ? "Add a note" : "Edit note")
+                if let onEditNote {
+                    CircleButton(symbol: agent?.note == nil ? "square.and.pencil" : "pencil", action: onEditNote)
+                        .help(agent?.note == nil ? "Add a note" : "Edit note")
+                }
+                if let clear {
+                    CircleButton(symbol: "checkmark", action: clear).help("Mark as seen")
+                }
             }
             .transition(.scale(scale: 0.6).combined(with: .opacity))
-        } else if let clear, showsActions {
-            CircleButton(symbol: "checkmark", action: clear).help("Mark as seen")
-                .transition(.scale(scale: 0.6).combined(with: .opacity))
         } else if let waited {
             Text(waited)
                 .font(.system(size: 11, weight: .semibold).monospacedDigit())
@@ -1119,7 +1192,7 @@ struct EdgeRow: View {
     }
 }
 
-/// A small round action on a row (snooze, note, mark as seen).
+/// A small round action on a row (continue elsewhere, snooze, note, mark as seen).
 struct CircleButton: View {
     let symbol: String
     let action: () -> Void

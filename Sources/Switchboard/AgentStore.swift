@@ -23,6 +23,17 @@ final class AgentStore: ObservableObject {
     var onAttention: ((Agent) -> Void)?
     /// Called when a snoozed chat comes back.
     var onSnoozeEnded: ((Agent) -> Void)?
+    /// Called when an agent has been waiting on you longer than `remindAfter`, then every half hour.
+    var onStillWaiting: ((Agent) -> Void)?
+
+    /// Minutes an agent can wait on you before Switchboard reminds you; 0 turns reminders off.
+    static var remindAfter: Int {
+        get { UserDefaults.standard.object(forKey: "remindAfterMinutes") as? Int ?? 10 }
+        set { UserDefaults.standard.set(newValue, forKey: "remindAfterMinutes") }
+    }
+    static let remindAgain: TimeInterval = 30 * 60
+    /// When each waiting agent was last reminded about.
+    private var reminded: [String: Date] = [:]
     /// Debug only: which note is being typed and whether the strip has keyboard focus.
     var noteDebug: (() -> [String: Any])?
 
@@ -84,22 +95,61 @@ final class AgentStore: ObservableObject {
 
     // MARK: Polling
 
-    /// Reads the Claude apps' unread lists, drops chats that closed, and wakes snoozed chats.
+    /// Reads the Claude apps' unread lists, clears finished chats you've since opened, drops chats
+    /// that closed, wakes snoozed chats, and reminds you about long waits.
     func poll() {
         guard !polling else { return }
         polling = true
         let apps = claudeApps
+        let finished = byID.values.filter { $0.state == .done && $0.hostApp?.isClaudeDesktop == true }
+            .compactMap(\.appSessionID)
         pollQueue.async { [weak self] in
             let marked = apps.markedChats()
+            let focused = finished.isEmpty ? [:] : apps.lastFocused(finished)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.applyMarked(marked)
+                    self.clearSeen(focused)
                     self.prune()
                     self.wakeSnoozed()
+                    self.remind()
                     self.polling = false
                 }
             }
+        }
+    }
+
+    /// A finished chat you've opened in its Claude app since it finished has been seen.
+    private func clearSeen(_ focused: [String: Date]) {
+        guard !focused.isEmpty else { return }
+        var changed = false
+        for (id, agent) in byID where agent.state == .done {
+            guard let chat = agent.appSessionID, let seen = focused[chat],
+                  seen > agent.lastChange.addingTimeInterval(1) else { continue }
+            byID[id]?.state = .idle
+            byID[id]?.lastChange = seen
+            log("seen in app \(id.dropFirst("session:".count).prefix(8))")
+            changed = true
+        }
+        if changed {
+            publish()
+            scheduleSave()
+        }
+    }
+
+    /// Reminds you once an agent has been waiting on you for `remindAfter` minutes, then every half hour.
+    private func remind() {
+        let after = Self.remindAfter
+        guard after > 0 else { return }
+        let now = Date()
+        for agent in agents where agent.displayState == .needsYou && agent.inInbox {
+            guard now.timeIntervalSince(agent.lastChange) >= TimeInterval(after * 60) else { continue }
+            if let last = reminded[agent.id], last > agent.lastChange,
+               now.timeIntervalSince(last) < Self.remindAgain { continue }
+            reminded[agent.id] = now
+            log("reminded \(agent.id.dropFirst("session:".count).prefix(8))")
+            onStillWaiting?(agent)
         }
     }
 
@@ -128,26 +178,62 @@ final class AgentStore: ObservableObject {
 
     // MARK: Hooks
 
-    func ingest(_ event: HookEvent) {
+    /// Keeps the last 120 lines for /state.
+    private func log(_ line: String) {
         let stamp = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withTime, .withColonSeparatorInTime])
-        recentEvents.append("\(stamp) \(event.agent) \((event.sessionID ?? "?").prefix(8)) \(event.name)"
-                            + (event.toolName.map { " \($0)" } ?? "") + (event.notificationType.map { " [\($0)]" } ?? "")
-                            + (event.isHeadless ? " (headless, ignored)" : ""))
+        recentEvents.append("\(stamp) \(line)")
         if recentEvents.count > 120 { recentEvents.removeFirst(recentEvents.count - 120) }
+    }
+
+    func ingest(_ event: HookEvent) {
+        log("\(event.agent) \((event.sessionID ?? "?").prefix(8)) \(event.name)"
+            + (event.toolName.map { " \($0)" } ?? "") + (event.notificationType.map { " [\($0)]" } ?? "")
+            + (event.isHeadless ? " (headless, ignored)" : "")
+            + (event.isCodexBackgroundRun ? " (Codex background run, ignored)" : ""))
         guard !event.isHeadless, let session = event.sessionID else { return }
         let id = "session:\(session)"
+        // A chat we already know keeps its transcript even if one event leaves it out.
+        if event.isCodexBackgroundRun, byID[id]?.transcriptPath == nil { return }
+        let process = event.pid.flatMap(HostApp.agentProcess)
+        // A process that no longer speaks for this chat (say, ending after it moved to another app).
+        if let process, retired[id]?.contains(process) == true { return }
 
         var agent = byID[id] ?? Agent(id: id, kind: AgentKind(rawValue: event.agent) ?? .other, cwd: event.cwd ?? NSHomeDirectory())
         if let kind = AgentKind(rawValue: event.agent) { agent.kind = kind }
         agent.sessionID = session
         if let path = event.transcriptPath { agent.transcriptPath = path }
         if let cwd = event.cwd { agent.cwd = cwd }
-        if agent.hostApp == nil, let pid = event.pid {
+        // A new process for a known chat means it was reopened, maybe in another app: follow it.
+        if let pid = event.pid, agent.hostApp == nil || (process != nil && process != agent.agentPID) {
             agent.hostApp = HostApp.resolve(from: pid)
-            agent.agentPID = HostApp.agentProcess(from: pid)
+            agent.agentPID = process
         }
         if agent.appSessionID == nil, agent.hostApp?.isClaudeDesktop == true { prefetchAppSession(id, session: session) }
         agent.lastHookAt = Date()
+
+        // A Codex automation's check-in stays out of sight: the chat doesn't start working or finish
+        // for it. It shows only if it needs you or its reply says you should hear about it.
+        if event.name == "UserPromptSubmit" { agent.inHeartbeat = event.prompt.map(Heartbeat.isHeartbeat) ?? false }
+        let heartbeat = event.lastAssistantMessage.flatMap(Heartbeat.init(reply:))
+        if agent.inHeartbeat || heartbeat != nil {
+            switch event.name {
+            case "SessionStart", "UserPromptSubmit", "PostToolUse", "PostToolUseFailure":
+                byID[id] = agent
+                return
+            case "PreToolUse" where event.askedQuestion == nil && event.toolName != "ExitPlanMode":
+                byID[id] = agent
+                return
+            case "Stop", "agent-turn-complete":
+                agent.inHeartbeat = false
+                if heartbeat?.notify != true {
+                    byID[id] = agent
+                    scheduleSave()
+                    return
+                }
+            default:
+                break  // a permission prompt or an error needs you all the same
+            }
+        }
 
         var new = agent.state
         switch event.name {
@@ -192,7 +278,11 @@ final class AgentStore: ObservableObject {
             agent.hookQuestion = nil
             agent.notice = nil
             agent.activity = nil
-            if let message = event.lastAssistantMessage { agent.lastMessage = message }
+            if let heartbeat {
+                agent.lastMessage = heartbeat.message ?? "An automation has an update"
+            } else if let message = event.lastAssistantMessage {
+                agent.lastMessage = message
+            }
             new = .done
         case "StopFailure":
             agent.activity = nil
@@ -219,11 +309,15 @@ final class AgentStore: ObservableObject {
     }
 
     private func refreshTitle(_ id: String) {
-        guard let path = byID[id]?.transcriptPath,
+        guard let agent = byID[id] else { return }
+        // Codex keeps thread names in its own database; Claude Code writes them into the transcript.
+        let thread = agent.kind == .codex ? agent.sessionID : nil
+        let path = agent.transcriptPath
+        guard thread != nil || path != nil,
               titleCheckedAt[id].map({ Date().timeIntervalSince($0) > 10 }) ?? true else { return }
         titleCheckedAt[id] = Date()
         work.async { [weak self] in
-            let title = Transcript.title(path: path)
+            let title = thread.flatMap(CodexThreads.title) ?? path.flatMap(Transcript.title)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, let title, var agent = self.byID[id], agent.title != title else { return }
@@ -292,7 +386,8 @@ final class AgentStore: ObservableObject {
         save(notes, to: Self.notesURL)
     }
 
-    /// Hides a marked chat until `date`, then brings it back with a nudge and a notification.
+    /// Hides a chat until `date`, then brings it back with a nudge and a notification. A chat that
+    /// starts needing you or finishes comes back sooner.
     func snooze(_ id: String, until date: Date) {
         snoozes[id] = date
         publish()
@@ -341,6 +436,10 @@ final class AgentStore: ObservableObject {
         agent.dismissedAt = nil
         if new == .working { agent.notice = nil }
         byID[id] = agent
+        if new == .needsYou || new == .done, snoozes.removeValue(forKey: id) != nil {
+            publish()
+            save(snoozes, to: Self.snoozesURL)
+        }
 
         switch new {
         case .needsYou:
@@ -436,6 +535,12 @@ final class AgentStore: ObservableObject {
         }
     }
 
+    /// Debug: pretend an agent's last change happened `seconds` earlier.
+    func debugAge(_ id: String, by seconds: TimeInterval) {
+        byID[id]?.lastChange.addTimeInterval(-seconds)
+        publish()
+    }
+
     /// Debug: find the app's chat id for an agent without opening anything.
     func debugLookup(_ id: String) {
         guard let session = byID[id]?.sessionID else { return }
@@ -458,6 +563,10 @@ final class AgentStore: ObservableObject {
             showToast("Switch to the terminal this agent is running in.")
             return
         }
+        if host.isCodexDesktop {
+            host.open(codexThread: agent.sessionID)
+            return
+        }
         guard host.isClaudeDesktop, agent.appSessionID == nil, let session = agent.sessionID else {
             host.open(chat: agent.appSessionID)
             return
@@ -473,6 +582,27 @@ final class AgentStore: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Processes that no longer speak for a chat, by agent id: the one left in the app a chat moved
+    /// out of, and old ones ended so an app starts afresh. Their events (like ending) are ignored.
+    private var retired: [String: Set<pid_t>] = [:]
+
+    func retire(_ id: String, processes: [pid_t]) {
+        retired[id, default: []].formUnion(processes)
+    }
+
+    /// The chat now continues in another Claude app (another profile); open it there from now on.
+    /// It keeps its app chat id, which is the same in every profile that lists it. Its process in the
+    /// old app may linger; the chat follows whichever process the new app starts for it.
+    func moveChat(_ id: String, to host: HostApp) {
+        guard var agent = byID[id] else { return }
+        if let old = agent.agentPID, agent.hostApp?.bundlePath != host.bundlePath { retire(id, processes: [old]) }
+        agent.agentPID = nil
+        agent.hostApp = host
+        byID[id] = agent
+        publish()
+        scheduleSave()
     }
 
     func installHooks() -> String {
@@ -562,6 +692,8 @@ final class AgentStore: ObservableObject {
         for s in saved where s.id.hasPrefix("session:") {
             // Skip chats that closed while Switchboard wasn't running.
             if let pid = s.agentPID, !HostApp.isAlive(pid) { continue }
+            // Codex background runs saved by older versions: a real thread's log is named after it.
+            if s.kind == .codex, let session = s.sessionID, s.transcriptPath?.contains(session) != true { continue }
             var agent = Agent(id: s.id, kind: s.kind, cwd: s.cwd)
             agent.sessionID = s.sessionID
             agent.appSessionID = s.appSessionID
@@ -573,11 +705,18 @@ final class AgentStore: ObservableObject {
             agent.hookQuestion = s.hookQuestion
             agent.notice = s.notice
             agent.lastMessage = s.lastMessage
+            // Saved by older versions: a quiet automation check-in counted as finished.
+            if let heartbeat = s.lastMessage.flatMap(Heartbeat.init(reply:)) {
+                agent.lastMessage = heartbeat.notify ? heartbeat.message : nil
+                if !heartbeat.notify, agent.state == .done { agent.state = .idle }
+            }
             agent.task = s.task.flatMap { Agent.isInjected($0) ? nil : $0 }
             agent.firstSeen = s.firstSeen
             agent.lastChange = s.lastChange
             agent.lastHookAt = s.lastHookAt
             byID[s.id] = agent
+            // Waits from before a restart were already reminded about; start the half-hour clock over.
+            if agent.state == .needsYou { reminded[s.id] = Date() }
         }
         publish()
         for (id, agent) in byID {

@@ -103,7 +103,8 @@ final class UnreadWatcher {
 
     // MARK: Opening a chat
 
-    private var localIDs: [String: String] = [:]  // Claude Code session id → app chat id
+    private var localIDs: [String: String] = [:]   // Claude Code session id → app chat id
+    private var chatFiles: [String: [URL]] = [:]    // app chat id → its session file in each profile listing it
     private var indexed: Set<String> = []          // session files already read
 
     /// The app's id for a chat ("local_…"), from each profile's session files. The Claude Code session
@@ -135,12 +136,37 @@ final class UnreadWatcher {
                         // on a half-written file: try a few times, and if it still fails, try again on
                         // the next lookup instead of skipping the file for good.
                         guard let session = Self.sessionID(in: file, marker: marker) else { continue }
-                        localIDs[session] = file.deletingPathExtension().lastPathComponent
+                        let chat = file.deletingPathExtension().lastPathComponent
+                        localIDs[session] = chat
+                        chatFiles[chat, default: []].append(file)
                         indexed.insert(file.path)
                     }
                 }
             }
         }
+    }
+
+    /// When you last looked at each chat in a Claude app: the "lastFocusedAt" near the start of its
+    /// session file. A chat listed in two profiles (see `ChatMirror`) counts when seen in either.
+    func lastFocused(_ chats: [String]) -> [String: Date] {
+        var result: [String: Date] = [:]
+        if chats.contains(where: { chatFiles[$0] == nil }) { reindex() }
+        for chat in chats {
+            for file in chatFiles[chat] ?? [] {
+                guard let handle = try? FileHandle(forReadingFrom: file) else { continue }
+                let head = (try? handle.read(upToCount: 4096)) ?? Data()
+                try? handle.close()
+                if let seen = Self.focusTime(in: head), seen > result[chat] ?? .distantPast { result[chat] = seen }
+            }
+        }
+        return result
+    }
+
+    /// `"lastFocusedAt":1791695598782` (milliseconds) in the start of a session file.
+    static func focusTime(in head: Data) -> Date? {
+        guard let start = head.range(of: Data("\"lastFocusedAt\":".utf8))?.upperBound else { return nil }
+        let digits = head[start...].prefix { (48...57).contains($0) }
+        return Double(String(decoding: digits, as: UTF8.self)).map { Date(timeIntervalSince1970: $0 / 1000) }
     }
 
     private static func sessionID(in file: URL, marker: Data) -> String? {
@@ -235,7 +261,7 @@ final class UnreadWatcher {
 
     /// Running Claude desktop copies keyed by their data directory. A copy started with
     /// --user-data-dir uses that folder; the default one uses ~/Library/Application Support/Claude.
-    private static func runningHosts() -> [String: HostApp] {
+    static func runningHosts() -> [String: HostApp] {
         var hosts: [String: HostApp] = [:]
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier == "com.anthropic.claudefordesktop" {

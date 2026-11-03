@@ -16,6 +16,27 @@ enum Transcript {
         return nil
     }
 
+    /// When the conversation last had a message, yours or the agent's (not the bookkeeping entries
+    /// the app adds, like links). Read from the end of the log.
+    static func lastMessageTime(path: String) -> Date? {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? handle.close() }
+        let size = (try? handle.seekToEnd()) ?? 0
+        let window: UInt64 = 2_000_000
+        try? handle.seek(toOffset: size > window ? size - window : 0)
+        guard let data = try? handle.readToEnd() else { return nil }
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        for line in data.split(separator: UInt8(ascii: "\n")).reversed() {
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                  ["user", "assistant"].contains(obj["type"] as? String ?? ""),
+                  let stamp = obj["timestamp"] as? String,
+                  let date = parser.date(from: stamp) ?? ISO8601DateFormatter().date(from: stamp) else { continue }
+            return date
+        }
+        return nil
+    }
+
     /// The chat's title as the Claude app shows it in its sidebar (the log's latest "custom-title"
     /// entry). The app rewrites it often, so the end of the file is enough.
     static func title(path: String) -> String? {
