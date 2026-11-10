@@ -8,7 +8,21 @@ import ServiceManagement
 //   --previous-chats [--bring-over] [data dir…]
 //                                      chats each profile has under an account it was signed in to before;
 //                                      --bring-over lists them under the current one (quit that app first)
+//   --background-work <session log>    what a Claude Code chat is waiting on: background jobs it
+//                                      hasn't heard back from, chats it started, a scheduled check-in
 let arguments = CommandLine.arguments
+if let flag = arguments.firstIndex(of: "--background-work") {
+    guard arguments.indices.contains(flag + 1) else {
+        print("Usage: Switchboard --background-work <path to a Claude Code session log (.jsonl)>")
+        exit(1)
+    }
+    let waits = BackgroundWork().state(of: arguments[flag + 1]).waits()
+    for wait in waits {
+        print("\(wait.kind.rawValue): \(wait.label.isEmpty ? wait.id : wait.label)  (until \(wait.until.formatted(date: .abbreviated, time: .shortened)))")
+    }
+    if waits.isEmpty { print("Nothing running in the background that it's waiting on.") }
+    exit(0)
+}
 if let flag = arguments.firstIndex(of: "--previous-chats") {
     let dirs = arguments[(flag + 1)...].filter { !$0.hasPrefix("--") }.map { URL(fileURLWithPath: $0) }
     let mirror = ChatMirror()

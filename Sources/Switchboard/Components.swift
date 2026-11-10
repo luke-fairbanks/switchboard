@@ -46,10 +46,11 @@ struct KeyCap: View {
 
 struct StateBadge: View {
     let state: AgentState
+    var label: String?
     var body: some View {
         HStack(spacing: 5) {
             Circle().fill(state.color).frame(width: 6, height: 6)
-            Text(state.label).font(.system(size: 11, weight: .semibold))
+            Text(label ?? state.label).font(.system(size: 11, weight: .semibold))
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3)

@@ -91,6 +91,9 @@ struct Agent: Identifiable, Equatable {
     var activity: String?
     /// The turn running now is a Codex automation's scheduled check-in, not something you asked for.
     var inHeartbeat = false
+    /// Its turn ended, but it left work running that will wake it (a CI watch, a subagent, another
+    /// chat it handed work to), so it's still in progress rather than finished.
+    var waits: [Wait] = []
 
     var firstSeen = Date()
     var lastChange = Date()
@@ -123,8 +126,23 @@ struct Agent: Identifiable, Equatable {
         case .marked: return note ?? lastMessage.map(Agent.firstLine) ?? "Marked unread"
         case .needsYou: return question?.text ?? notice ?? "Waiting for you"
         case .done: return note ?? lastMessage.map(Agent.firstLine) ?? "Finished"
-        case .working: return activity ?? task ?? "Working…"
+        case .working: return waitSummary ?? activity ?? task ?? "Working…"
         case .idle: return note ?? lastMessage.map(Agent.firstLine) ?? "Idle"
+        }
+    }
+
+    /// "Waiting on: Merge PR 9176 to staging once CI is green", or nil while it isn't waiting.
+    var waitSummary: String? {
+        guard let first = waits.first else { return nil }
+        let more = waits.count > 1 ? " (+\(waits.count - 1) more)" : ""
+        switch first.kind {
+        case .checkIn:
+            let time = first.until.addingTimeInterval(-BackgroundWork.checkInGrace).formatted(date: .omitted, time: .shortened)
+            return "Checks back at \(time)" + more
+        case .chat:
+            return "Waiting on the “\(first.label)” chat" + more
+        default:
+            return "Waiting on: \(first.label)" + more
         }
     }
 

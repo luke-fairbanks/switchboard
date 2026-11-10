@@ -118,6 +118,8 @@ final class Handoff: ObservableObject {
     /// would split it. A chat that stopped with an error (say, a usage limit) is free to move.
     nonisolated static func blocker(_ agent: Agent, from source: String) -> String? {
         switch agent.state {
+        case .working where !agent.waits.isEmpty:
+            return "It's waiting on background work in \(source). Continue it elsewhere once that finishes, or stop it first."
         case .working:
             return "It's still working in \(source). Continue it elsewhere once it finishes, or stop it first."
         case .needsYou where agent.notice?.hasPrefix("Stopped with an error") != true:

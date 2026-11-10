@@ -788,7 +788,8 @@ struct EdgeToolbarView: View {
     private var finished: Int { agents.filter { $0.displayState == .done }.count }
     private var marked: Int { store.agents.filter { $0.displayState == .marked && !$0.isSnoozed }.count }
     private var snoozed: Int { store.agents.filter(\.isSnoozed).count }
-    private var working: Int { agents.filter { $0.displayState == .working }.count }
+    private var working: Int { agents.filter { $0.displayState == .working && $0.waits.isEmpty }.count }
+    private var inBackground: Int { agents.filter { $0.displayState == .working && !$0.waits.isEmpty }.count }
     private var wantsAttention: Bool { needsYou + finished > 0 }
 
     private func isSelected(_ agent: Agent) -> Bool { model.keyboard && model.selection == agent.id }
@@ -962,6 +963,7 @@ struct EdgeToolbarView: View {
         var parts: [String] = []
         if needsYou > 0 && finished > 0 { parts.append("\(finished) finished") }
         if working > 0 { parts.append("\(working) working") }
+        if inBackground > 0 { parts.append("\(inBackground) waiting on background work") }
         if marked > 0 { parts.append("\(marked) marked unread") }
         if snoozed > 0 { parts.append("\(snoozed) snoozed") }
         if idle > 0 { parts.append("\(idle) idle") }
@@ -1069,7 +1071,7 @@ struct EdgeRow: View {
 
     /// The tally mark on the closed tab, set against its inner edge. Fades as the panel opens.
     private var mark: some View {
-        TallyMark(state: agent == nil ? .idle : state)
+        TallyMark(state: agent == nil ? .idle : state, waiting: agent?.waits.isEmpty == false)
             .padding(onLeft ? .trailing : .leading, 5)
             .frame(width: EdgeMetrics.compactWidth, height: EdgeMetrics.compactRow,
                    alignment: onLeft ? .trailing : .leading)
@@ -1078,7 +1080,7 @@ struct EdgeRow: View {
 
     private var content: some View {
         HStack(spacing: 10) {
-            StatusTile(state: state, symbol: agent == nil ? placeholderSymbol : nil)
+            StatusTile(state: state, symbol: agent == nil ? placeholderSymbol : agent?.waits.isEmpty == false ? "hourglass" : nil)
             VStack(alignment: .leading, spacing: 3) {
                 Text(agent?.label ?? (placeholder.hasPrefix("Nothing") ? "All quiet" : "No agents yet"))
                     .font(.system(size: 13, weight: .medium))
@@ -1180,7 +1182,7 @@ struct EdgeRow: View {
         case .marked: return agent.lastMessage.map(Agent.firstLine) ?? "Marked unread"
         case .needsYou: return agent.question?.text ?? agent.notice ?? "Waiting for your answer"
         case .done: return agent.lastMessage.map(Agent.firstLine) ?? "Finished, ready for review"
-        case .working: return agent.activity ?? agent.task ?? "Working…"
+        case .working: return agent.waitSummary ?? agent.activity ?? agent.task ?? "Working…"
         case .idle: return "Idle"
         }
     }
@@ -1258,9 +1260,10 @@ struct MoreRow: View {
 }
 
 /// One short mark per agent on the closed tab: longer and warm when it needs you, solid when
-/// finished, gently breathing while it works.
+/// finished, gently breathing while it works, still while it waits on a background job.
 struct TallyMark: View {
     let state: AgentState
+    var waiting = false
 
     var body: some View {
         switch state {
@@ -1268,6 +1271,8 @@ struct TallyMark: View {
             LayerGlyph(kind: .bar(breathing: false), color: NSColor(StripPalette.ember)).frame(width: 12, height: 3)
         case .done:
             LayerGlyph(kind: .bar(breathing: false), color: NSColor.white.withAlphaComponent(0.9)).frame(width: 9, height: 3)
+        case .working where waiting:
+            LayerGlyph(kind: .bar(breathing: false), color: NSColor.white.withAlphaComponent(0.6)).frame(width: 9, height: 3)
         case .working:
             LayerGlyph(kind: .bar(breathing: true), color: .white).frame(width: 9, height: 3)
         case .marked, .idle:

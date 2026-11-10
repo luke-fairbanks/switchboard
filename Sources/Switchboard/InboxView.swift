@@ -297,7 +297,7 @@ struct AgentRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
-            StatusTile(state: agent.displayState, size: 20)
+            StatusTile(state: agent.displayState, size: 20, symbol: agent.waits.isEmpty ? nil : "hourglass")
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(agent.label)
@@ -427,6 +427,9 @@ struct AgentDetailView: View {
                 if agent.state == .needsYou, let question = agent.question {
                     questionView(question)
                 }
+                if !agent.waits.isEmpty {
+                    callout(waitDetail, systemImage: "hourglass", tint: Color.primary)
+                }
                 if let note = agent.note {
                     callout(note, systemImage: "note.text", tint: Color.primary)
                 }
@@ -452,7 +455,7 @@ struct AgentDetailView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
                 Text(agent.label).font(.system(size: 19, weight: .bold)).lineLimit(2)
-                StateBadge(state: agent.displayState)
+                StateBadge(state: agent.displayState, label: agent.waits.isEmpty ? nil : "Waiting")
                 Spacer()
                 if agent.hostApp != nil {
                     Button { store.open(agent.id) } label: {
@@ -502,6 +505,18 @@ struct AgentDetailView: View {
             .controlSize(.small)
             .fixedSize()
         }
+    }
+
+    /// Its turn ended with work still running; it picks up again by itself when that finishes.
+    private var waitDetail: String {
+        let items = agent.waits.map { wait -> String in
+            switch wait.kind {
+            case .chat: return "the “\(wait.label)” chat"
+            case .checkIn: return "a check-in at \(wait.until.addingTimeInterval(-BackgroundWork.checkInGrace).formatted(date: .omitted, time: .shortened))"
+            default: return wait.label
+            }
+        }
+        return "Not finished yet. It picks up again by itself when this is done:\n" + items.map { "• \($0)" }.joined(separator: "\n")
     }
 
     private func callout(_ text: String, systemImage: String, tint: Color) -> some View {

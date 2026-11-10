@@ -46,6 +46,8 @@ final class AgentStore: ObservableObject {
     private var titleCheckedAt: [String: Date] = [:]
     /// Used only on the poll queue.
     private nonisolated let claudeApps = UnreadWatcher()
+    /// Used only on the work queue.
+    private nonisolated let background = BackgroundWork()
     private var recentEvents: [String] = []
 
     var inbox: [Agent] {
@@ -111,6 +113,7 @@ final class AgentStore: ObservableObject {
                     guard let self else { return }
                     self.applyMarked(marked)
                     self.clearSeen(focused)
+                    self.settleWaits()
                     self.prune()
                     self.wakeSnoozed()
                     self.remind()
@@ -167,7 +170,7 @@ final class AgentStore: ObservableObject {
                 changed = true
                 continue
             }
-            if gone || silence > 24 * 3600 || (silence > 4 * 3600 && agent.state != .needsYou) {
+            if gone || silence > 24 * 3600 || (silence > 4 * 3600 && agent.state != .needsYou && agent.waits.isEmpty) {
                 byID.removeValue(forKey: id)
                 changed = true
             }
@@ -235,6 +238,8 @@ final class AgentStore: ObservableObject {
             }
         }
 
+        // Anything it does means it isn't just waiting anymore; a turn that ends looks again below.
+        if event.name != "Notification" { agent.waits = [] }
         var new = agent.state
         switch event.name {
         case "SessionStart":
@@ -269,6 +274,7 @@ final class AgentStore: ObservableObject {
                 || message.localizedCaseInsensitiveContains("permission") {
                 // Keep a specific ask from PermissionRequest over Claude's generic "needs your permission".
                 if agent.notice == nil { agent.notice = message.isEmpty ? "Waiting for permission" : message }
+                agent.waits = []
                 new = .needsYou
             }
         case "PermissionRequest":
@@ -301,11 +307,69 @@ final class AgentStore: ObservableObject {
 
         let old = agent.state
         byID[id] = agent
-        if new != old { setState(id, new, at: Date()) }
+        // A Claude Code turn can end with work running that will wake it; look before calling it finished.
+        if new == .done, event.name == "Stop", agent.kind == .claude, heartbeat == nil, let path = agent.transcriptPath {
+            finishTurn(id, transcript: path)
+        } else if new != old {
+            setState(id, new, at: Date())
+        }
         publish()
         scheduleSave()
         // Titles appear after the first exchange and get renamed, so check again now and then.
         if agent.title == nil || ["UserPromptSubmit", "Stop"].contains(event.name) { refreshTitle(id) }
+    }
+
+    /// A Claude Code turn ended. If it left work running that will wake it (a CI watch, a subagent,
+    /// another chat it handed work to), it isn't finished: it stays in progress, showing what it's
+    /// waiting on, and finishes the next time it stops with nothing left to wait for.
+    private func finishTurn(_ id: String, transcript path: String) {
+        let stoppedAt = Date()
+        let stop = byID[id]?.lastHookAt
+        let background = background
+        work.async { [weak self] in
+            let found = background.state(of: path).waits(at: stoppedAt)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    // It did something since (started again, asked you something): that wins.
+                    guard let self, self.byID[id]?.lastHookAt == stop else { return }
+                    let waits = found.filter { self.stillRunning($0, at: Date()) }
+                    if waits.isEmpty {
+                        if self.byID[id]?.state != .done { self.setState(id, .done, at: stoppedAt) }
+                    } else {
+                        self.byID[id]?.waits = waits
+                        self.log("waiting on \(waits.count): \(waits[0].label.prefix(60))")
+                        if self.byID[id]?.state != .working { self.setState(id, .working, at: stoppedAt) }
+                    }
+                    self.publish()
+                    self.scheduleSave()
+                }
+            }
+        }
+    }
+
+    /// Whether a wait still holds: it isn't past its time, and a chat it handed work to is still at
+    /// it. That chat's note wakes this one when it stops; `grace` gives the note time to arrive.
+    private func stillRunning(_ wait: Wait, at now: Date, grace: TimeInterval = 0) -> Bool {
+        guard wait.until > now else { return false }
+        guard wait.kind == .chat else { return true }
+        guard let other = byID.values.first(where: { $0.appSessionID == wait.id }) else { return false }
+        return other.state == .working || now.timeIntervalSince(other.lastChange) < grace
+    }
+
+    /// A waiting chat whose waits ran out (a job that hung, a chat that stopped without waking it)
+    /// is finished after all.
+    private func settleWaits() {
+        let now = Date()
+        for (id, agent) in byID where !agent.waits.isEmpty {
+            let left = agent.waits.filter { stillRunning($0, at: now, grace: 120) }
+            guard left.count < agent.waits.count else { continue }
+            byID[id]?.waits = left
+            if left.isEmpty {
+                log("nothing left to wait on \(id.dropFirst("session:".count).prefix(8))")
+                setState(id, .done, at: now)
+            }
+            scheduleSave()
+        }
     }
 
     private func refreshTitle(_ id: String) {
@@ -651,6 +715,7 @@ final class AgentStore: ObservableObject {
         var firstSeen: Date
         var lastChange: Date
         var lastHookAt: Date?
+        var waits: [Wait]?
     }
 
     private func scheduleSave() {
@@ -668,7 +733,8 @@ final class AgentStore: ObservableObject {
                   transcriptPath: $0.transcriptPath, hostApp: $0.hostApp, title: $0.title, agentPID: $0.agentPID,
                   state: $0.state, hookQuestion: $0.hookQuestion, notice: $0.notice,
                   lastMessage: $0.lastMessage.map { String($0.prefix(4000)) }, task: $0.task,
-                  firstSeen: $0.firstSeen, lastChange: $0.lastChange, lastHookAt: $0.lastHookAt)
+                  firstSeen: $0.firstSeen, lastChange: $0.lastChange, lastHookAt: $0.lastHookAt,
+                  waits: $0.waits.isEmpty ? nil : $0.waits)
         }
         save(saved, to: Self.saveURL)
     }
@@ -714,6 +780,7 @@ final class AgentStore: ObservableObject {
             agent.firstSeen = s.firstSeen
             agent.lastChange = s.lastChange
             agent.lastHookAt = s.lastHookAt
+            agent.waits = s.waits ?? []
             byID[s.id] = agent
             // Waits from before a restart were already reminded about; start the half-hour clock over.
             if agent.state == .needsYou { reminded[s.id] = Date() }
@@ -747,6 +814,7 @@ final class AgentStore: ObservableObject {
             if let n = a.notice { d["notice"] = n }
             if let m = a.lastMessage { d["lastMessage"] = String(m.prefix(400)) }
             if let n = a.note { d["note"] = n }
+            if !a.waits.isEmpty { d["waits"] = a.waits.map { "\($0.kind.rawValue): \($0.label)" } }
             if let s = a.snoozedUntil { d["snoozedUntil"] = ISO8601DateFormatter().string(from: s) }
             if let l = a.appSessionID { d["appSessionID"] = l }
             if let sid = a.sessionID { d["sessionID"] = sid }
