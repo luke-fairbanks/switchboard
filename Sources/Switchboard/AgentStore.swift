@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Foundation
 import SwiftUI
+import SystemConfiguration
 
 /// Every agent Switchboard knows about, from hook events and the Claude apps' unread lists.
 @MainActor
@@ -558,6 +559,27 @@ final class AgentStore: ObservableObject {
 
     // MARK: Actions
 
+    /// A change made on the iPhone (`POST /action`).
+    func perform(_ args: [String: Any]) -> Bool {
+        guard let id = args["agent"] as? String, let agent = byID[id] else { return false }
+        switch args["action"] as? String {
+        case "seen":
+            guard agent.state == .done else { return false }
+            clear(id)
+        case "snooze":
+            guard let until = (args["until"] as? Double).map(Date.init(timeIntervalSince1970:)), until > Date() else { return false }
+            snooze(id, until: until)
+        case "unsnooze":
+            unsnooze(id)
+        case "note":
+            setNote(id, args["text"] as? String ?? "")
+        default:
+            return false
+        }
+        log("from iPhone: \(args["action"] as? String ?? "?") \(id.dropFirst("session:".count).prefix(8))")
+        return true
+    }
+
     /// Clears a card: finished work is marked seen; a question is hidden until something changes.
     func clear(_ id: String) {
         guard var agent = byID[id] else { return }
@@ -803,16 +825,24 @@ final class AgentStore: ObservableObject {
         return pollQueue.sync { apps.debugIndex(sessions) }
     }
 
-    func stateJSON() -> Data {
+    /// "Luke's MacBook Pro", as set in System Settings.
+    private static let computerName = SCDynamicStoreCopyComputerName(nil, nil) as String? ?? "Mac"
+
+    /// Everything the strip shows, plus `alerts` (the notifications the iPhone app should get).
+    func stateJSON(alerts: [[String: Any]] = []) -> Data {
         let list: [[String: Any]] = agents.map { a in
             var d: [String: Any] = [
                 "id": a.id, "label": a.label, "kind": a.kind.rawValue, "state": a.state.rawValue,
-                "cwd": a.cwd, "inInbox": a.inInbox,
+                "cwd": a.cwd, "folder": a.folder, "inInbox": a.inInbox,
                 "shown": a.displayState.rawValue, "markedUnread": a.markedUnread,
+                "summary": a.summary, "lastChange": a.lastChange.timeIntervalSince1970,
             ]
-            if let q = a.question { d["question"] = q.text }
+            if let q = a.question {
+                d["question"] = q.text
+                if !q.options.isEmpty { d["options"] = q.options.map(\.label) }
+            }
             if let n = a.notice { d["notice"] = n }
-            if let m = a.lastMessage { d["lastMessage"] = String(m.prefix(400)) }
+            if let m = a.lastMessage { d["lastMessage"] = String(m.prefix(3000)) }
             if let n = a.note { d["note"] = n }
             if !a.waits.isEmpty { d["waits"] = a.waits.map { "\($0.kind.rawValue): \($0.label)" } }
             if let s = a.snoozedUntil { d["snoozedUntil"] = ISO8601DateFormatter().string(from: s) }
@@ -821,7 +851,8 @@ final class AgentStore: ObservableObject {
             if let h = a.hostApp { d["host"] = h.name; d["hostPid"] = Int(h.pid) }
             return d
         }
-        return (try? JSONSerialization.data(withJSONObject: ["agents": list,
+        return (try? JSONSerialization.data(withJSONObject: ["agents": list, "alerts": alerts,
+                                                             "mac": Self.computerName,
                                                              "accessibility": AXIsProcessTrusted(),
                                                              "noteEditing": noteDebug?() ?? [:],
                                                              "recentEvents": recentEvents,

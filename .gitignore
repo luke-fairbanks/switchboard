@@ -3,3 +3,6 @@ build/
 .swiftpm/
 .DS_Store
 xcuserdata/
+Phone/build/
+Phone/*.xcodeproj/
+Phone/*.log

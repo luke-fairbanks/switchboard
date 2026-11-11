@@ -1,17 +1,20 @@
 // Draws the app icon: three status dots on a dark rounded square.
 // Usage: swift scripts/make-icon.swift Resources/AppIcon.icns
+//        swift scripts/make-icon.swift --ios Phone/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+//        (the iPhone version fills the square edge to edge; iOS rounds the corners itself)
 import AppKit
 
-func render(_ px: Int) -> Data {
+func render(_ px: Int, fullBleed: Bool = false) -> Data {
     let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px, bitsPerSample: 8,
-                               samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                               samplesPerPixel: fullBleed ? 3 : 4, hasAlpha: !fullBleed, isPlanar: false,
                                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
     let s = CGFloat(px)
-    let inset = s * 0.1
+    let inset = fullBleed ? 0 : s * 0.1
     let tile = NSRect(x: inset, y: inset, width: s - inset * 2, height: s - inset * 2)
-    let path = NSBezierPath(roundedRect: tile, xRadius: tile.width * 0.225, yRadius: tile.width * 0.225)
+    let radius = fullBleed ? 0 : tile.width * 0.225
+    let path = NSBezierPath(roundedRect: tile, xRadius: radius, yRadius: radius)
     NSGradient(starting: NSColor(red: 0.16, green: 0.17, blue: 0.21, alpha: 1),
                ending: NSColor(red: 0.07, green: 0.08, blue: 0.10, alpha: 1))!.draw(in: path, angle: -90)
     // Edge strip, like the on-screen toolbar.
@@ -30,6 +33,12 @@ func render(_ px: Int) -> Data {
     }
     NSGraphicsContext.restoreGraphicsState()
     return rep.representation(using: .png, properties: [:])!
+}
+
+if CommandLine.arguments.count > 2, CommandLine.arguments[1] == "--ios" {
+    try! render(1024, fullBleed: true).write(to: URL(fileURLWithPath: CommandLine.arguments[2]))
+    print("Wrote \(CommandLine.arguments[2])")
+    exit(0)
 }
 
 let out = CommandLine.arguments[1]

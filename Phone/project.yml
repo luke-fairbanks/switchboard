@@ -1,0 +1,86 @@
+# The Switchboard iPhone app and Switchboard Bridge (the Mac helper it talks to through iCloud).
+# Generate the Xcode project with `xcodegen` in this folder; ./install-iphone.sh and ../build.sh do.
+name: SwitchboardPhone
+options:
+  deploymentTarget:
+    iOS: "18.0"
+    macOS: "14.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    DEVELOPMENT_TEAM: M58C5Q8BJC
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  Switchboard:
+    type: application
+    platform: iOS
+    sources: [App, Shared, Activity]
+    dependencies:
+      - target: SwitchboardWidgets
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lukefairbanks.switchboard
+        PRODUCT_NAME: Switchboard
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Switchboard
+        UILaunchScreen: {}
+        UIBackgroundModes: [remote-notification]
+        NSSupportsLiveActivities: true
+        NSSupportsLiveActivitiesFrequentUpdates: true
+        CFBundleURLTypes:
+          - CFBundleURLName: com.lukefairbanks.switchboard
+            CFBundleURLSchemes: [switchboard]
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        ITSAppUsesNonExemptEncryption: false
+    entitlements:
+      path: App/Switchboard.entitlements
+      properties:
+        aps-environment: development
+        com.apple.developer.icloud-container-identifiers: [iCloud.com.lukefairbanks.switchboard]
+        com.apple.developer.icloud-services: [CloudKit]
+    scheme: {}
+  # The Live Activity's Lock Screen and Dynamic Island views.
+  SwitchboardWidgets:
+    type: app-extension
+    platform: iOS
+    sources: [Widget, Activity, Shared/Wire.swift]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lukefairbanks.switchboard.widgets
+        PRODUCT_NAME: SwitchboardWidgets
+        TARGETED_DEVICE_FAMILY: "1"
+    info:
+      path: Widget/Info.plist
+      properties:
+        CFBundleDisplayName: Switchboard
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+  SwitchboardBridge:
+    type: application
+    platform: macOS
+    sources: [Bridge, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lukefairbanks.switchboard.bridge
+        PRODUCT_NAME: Switchboard Bridge
+        ENABLE_HARDENED_RUNTIME: NO
+        COMBINE_HIDPI_IMAGES: YES
+    info:
+      path: Bridge/Info.plist
+      properties:
+        CFBundleDisplayName: Switchboard Bridge
+        LSBackgroundOnly: true
+        LSMinimumSystemVersion: "14.0"
+    entitlements:
+      path: Bridge/Bridge.entitlements
+      properties:
+        com.apple.developer.icloud-container-identifiers: [iCloud.com.lukefairbanks.switchboard]
+        com.apple.developer.icloud-services: [CloudKit]
+    scheme: {}

@@ -135,12 +135,14 @@ struct HookEvent {
 
 /// Tiny HTTP server on 127.0.0.1 that receives hook events.
 /// POST /event  — hook payload (headers X-Agent, X-Pane)
-/// GET  /state  — current agents as JSON, for debugging
+/// GET  /state  — current agents as JSON (the iPhone bridge reads this)
+/// POST /action — a change made on the iPhone: {"agent", "action": seen|snooze|unsnooze|note, "until", "text"}
 final class HookServer {
     static let defaultPort: UInt16 = 47821
 
     var onEvent: ((HookEvent) -> Void)?
     var stateJSON: (() -> Data)?
+    var onAction: (([String: Any]) -> Bool)?
     /// Test-only actions (POST /debug/<action>), enabled with
     /// `defaults write local.switchboard.app debugEndpoints -bool YES`.
     var onDebug: ((String, [String: Any]) -> Bool)?
@@ -202,6 +204,10 @@ final class HookServer {
             }
         case ("GET", "/state"):
             respond(connection, body: stateJSON?() ?? Data("[]".utf8))
+        case ("POST", "/action"):
+            let args = (try? JSONSerialization.jsonObject(with: request.body) as? [String: Any]) ?? [:]
+            let ok = onAction?(args) ?? false
+            respond(connection, status: ok ? "200 OK" : "400 Bad Request", body: Data("{\"ok\":\(ok)}".utf8))
         case ("POST", let path) where path.hasPrefix("/debug/") && UserDefaults.standard.bool(forKey: "debugEndpoints"):
             let args = (try? JSONSerialization.jsonObject(with: request.body) as? [String: Any]) ?? [:]
             let ok = onDebug?(String(path.dropFirst("/debug/".count)), args) ?? false

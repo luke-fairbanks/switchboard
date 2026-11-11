@@ -15,6 +15,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     var onOpen: ((String) -> Void)?
     var shouldSuppress: () -> Bool = { false }
+    /// Gets every notification's text, even ones this Mac doesn't show, for the iPhone app (which
+    /// decides by itself whether you're away from the Mac).
+    var onPost: ((_ title: String, _ body: String, _ agent: Agent) -> Void)?
     private var enabled = false
 
     func setup() {
@@ -27,42 +30,42 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func post(_ agent: Agent) {
-        guard enabled, !shouldSuppress() else { return }
-        let content = UNMutableNotificationContent()
         let name = agent.hostApp.map { "\(agent.label) in \($0.name)" } ?? agent.label
         switch agent.state {
         case .needsYou:
             guard Self.notifyNeedsYou else { return }
-            content.title = "\(name) needs you"
-            content.body = agent.question?.text ?? agent.notice ?? "Waiting for your answer"
+            deliver("\(name) needs you", agent.question?.text ?? agent.notice ?? "Waiting for your answer",
+                    agent: agent, id: "\(agent.id)-needsYou")
         case .done:
             guard Self.notifyDone else { return }
-            content.title = "\(name) finished"
-            content.body = agent.lastMessage.map { String(Agent.firstLine($0).prefix(180)) } ?? "Ready for review"
+            deliver("\(name) finished", agent.lastMessage.map { String(Agent.firstLine($0).prefix(180)) } ?? "Ready for review",
+                    agent: agent, id: "\(agent.id)-done")
         default:
             return
         }
-        content.sound = .default
-        content.userInfo = ["agent": agent.id]
-        content.threadIdentifier = agent.id
-        let request = UNNotificationRequest(identifier: "\(agent.id)-\(agent.state.rawValue)", content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request)
     }
 
-    /// An agent has been waiting on you a while.
+    /// An agent has been waiting on you a while. Replaces the first "needs you" notification
+    /// instead of piling up.
     func postStillWaiting(_ agent: Agent) {
-        guard enabled, Self.notifyNeedsYou, !shouldSuppress() else { return }
-        let content = UNMutableNotificationContent()
+        guard Self.notifyNeedsYou else { return }
         let name = agent.hostApp.map { "\(agent.label) in \($0.name)" } ?? agent.label
-        content.title = "\(name) is still waiting"
         let waited = Self.duration(Date().timeIntervalSince(agent.lastChange))
-        content.body = "\(waited): " + (agent.question?.text ?? agent.notice ?? "Waiting for your answer")
+        deliver("\(name) is still waiting", "\(waited): " + (agent.question?.text ?? agent.notice ?? "Waiting for your answer"),
+                agent: agent, id: "\(agent.id)-needsYou")
+    }
+
+    /// Hands the text to the phone, then shows it here unless you're looking at the Inbox.
+    private func deliver(_ title: String, _ body: String, agent: Agent, id: String, evenWhileLooking: Bool = false) {
+        onPost?(title, body, agent)
+        guard enabled, evenWhileLooking || !shouldSuppress() else { return }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
         content.sound = .default
         content.userInfo = ["agent": agent.id]
         content.threadIdentifier = agent.id
-        // Replaces the first "needs you" notification instead of piling up.
-        UNUserNotificationCenter.current().add(
-            UNNotificationRequest(identifier: "\(agent.id)-needsYou", content: content, trigger: nil))
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
     }
 
     /// "12 minutes", "1 hour 5 minutes".
@@ -76,15 +79,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     /// A snoozed chat is back.
     func postSnoozeEnded(_ agent: Agent) {
-        guard enabled else { return }
-        let content = UNMutableNotificationContent()
-        content.title = "\(agent.label) is back"
-        content.body = agent.note ?? "You snoozed this chat. It's on the strip again."
-        content.sound = .default
-        content.userInfo = ["agent": agent.id]
-        content.threadIdentifier = agent.id
-        UNUserNotificationCenter.current().add(
-            UNNotificationRequest(identifier: "\(agent.id)-snooze-\(Date().timeIntervalSince1970)", content: content, trigger: nil))
+        deliver("\(agent.label) is back", agent.note ?? "You snoozed this chat. It's on the strip again.",
+                agent: agent, id: "\(agent.id)-snooze-\(Date().timeIntervalSince1970)", evenWhileLooking: true)
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,

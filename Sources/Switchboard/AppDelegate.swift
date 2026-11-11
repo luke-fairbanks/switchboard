@@ -128,6 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var handoff = Handoff(store: store)
     private let server = HookServer()
     private let notifier = Notifier()
+    private let phone = PhoneLink()
     private var inbox: InboxWindowController!
     private var toolbar: EdgeToolbarController!
     private var hotkey: HotkeyMonitor!
@@ -149,6 +150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         notifier.onOpen = { [weak self] id in self?.select(id) }
         notifier.shouldSuppress = { [weak self] in self?.inbox.isKey ?? false }
+        notifier.onPost = { [weak self] title, body, agent in self?.phone.alert(title, body, agent: agent.id) }
         notifier.setup()
         store.onAttention = { [weak self] agent in self?.notifier.post(agent) }
         store.onSnoozeEnded = { [weak self] agent in
@@ -164,7 +166,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated { self?.store.ingest(event) }
         }
         server.stateJSON = { [weak self] in
-            MainActor.assumeIsolated { self?.store.stateJSON() ?? Data() }
+            MainActor.assumeIsolated { self?.store.stateJSON(alerts: self?.phone.json ?? []) ?? Data() }
+        }
+        server.onAction = { [weak self] args in
+            MainActor.assumeIsolated { self?.store.perform(args) ?? false }
         }
         store.noteDebug = { [weak self] in self?.toolbar.debugNoteState ?? [:] }
         server.onDebug = { [weak self] action, args in
@@ -181,6 +186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotkey.start()
 
         store.start()
+        phone.start()
 
         handoff.report = { [weak self] title, text in self?.report(text, title: title) }
         handoff.confirm = { [weak self] message, text, button in self?.confirm(message, text, button: button) ?? false }
@@ -329,6 +335,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         notifyDone.state = Notifier.notifyDone ? .on : .off
         menu.addItem(notifyDone)
         menu.addItem(remindMenu())
+        if phone.isInstalled {
+            let mirror = item("Mirror to the Switchboard iPhone app", #selector(togglePhone), key: "")
+            mirror.state = PhoneLink.enabled ? .on : .off
+            mirror.toolTip = "Copies the strip to your private iCloud database so the iPhone app can show it, "
+                + "and sends its notifications to your phone while you're away from this Mac."
+            menu.addItem(mirror)
+        }
         let login = item("Open at login", #selector(toggleOpenAtLogin), key: "")
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(login)
@@ -448,6 +461,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func toggleNotifyNeedsYou() { Notifier.notifyNeedsYou.toggle() }
+    @objc private func togglePhone() { phone.setEnabled(!PhoneLink.enabled) }
     @objc private func toggleNotifyDone() { Notifier.notifyDone.toggle() }
 
     @objc private func toggleOpenAtLogin() {
