@@ -8,7 +8,9 @@ struct AgentListView: View {
     @State private var snoozing: PhoneAgent?
 
     private var agents: [PhoneAgent] { cloud.agents }
-    private var awake: [PhoneAgent] { agents.filter { !$0.isSnoozed } }
+    /// Pinned on the Mac: first, whatever their state, and not repeated below.
+    private var pinned: [PhoneAgent] { agents.filter(\.isPinned) }
+    private var awake: [PhoneAgent] { agents.filter { !$0.isSnoozed && !$0.isPinned } }
     private var needsYou: [PhoneAgent] { awake.filter { $0.state == "needsYou" }.sorted { $0.lastChange < $1.lastChange } }
     private var finished: [PhoneAgent] { awake.filter { $0.state == "done" }.sorted { $0.lastChange < $1.lastChange } }
     private var working: [PhoneAgent] {
@@ -16,15 +18,16 @@ struct AgentListView: View {
         awake.filter { $0.state == "working" }.sorted { ($0.isWaitingOnWork ? 1 : 0, $1.lastChange) < ($1.isWaitingOnWork ? 1 : 0, $0.lastChange) }
     }
     private var marked: [PhoneAgent] { awake.filter { $0.state == "marked" }.sorted { $0.lastChange > $1.lastChange } }
-    private var snoozed: [PhoneAgent] { agents.filter(\.isSnoozed).sorted { ($0.snoozedUntil ?? .distantFuture) < ($1.snoozedUntil ?? .distantFuture) } }
+    private var snoozed: [PhoneAgent] { agents.filter { $0.isSnoozed && !$0.isPinned }.sorted { ($0.snoozedUntil ?? .distantFuture) < ($1.snoozedUntil ?? .distantFuture) } }
     private var idleCount: Int { awake.filter { $0.state == "idle" }.count }
-    private var isEmpty: Bool { needsYou.isEmpty && finished.isEmpty && working.isEmpty && marked.isEmpty && snoozed.isEmpty }
+    private var isEmpty: Bool { pinned.isEmpty && needsYou.isEmpty && finished.isEmpty && working.isEmpty && marked.isEmpty && snoozed.isEmpty }
 
     var body: some View {
         NavigationStack(path: $path) {
             TimelineView(.periodic(from: .now, by: 20)) { context in
                 List {
                     Section { MacStatusRow(idle: idleCount, now: context.date) }
+                    group("Pinned", pinned, now: context.date)
                     group("Needs you", needsYou, now: context.date)
                     group("Finished", finished, now: context.date)
                     group("Working", working, now: context.date)
@@ -102,6 +105,12 @@ struct AgentListView: View {
                                 Button { snoozing = agent } label: { Label("Snooze", systemImage: "moon.zzz") }
                                     .tint(.indigo)
                             }
+                            Button {
+                                cloud.send(PhoneCommand(agent: agent.id, action: agent.isPinned ? .unpin : .pin))
+                            } label: {
+                                Label(agent.isPinned ? "Unpin" : "Pin", systemImage: agent.isPinned ? "pin.slash" : "pin")
+                            }
+                            .tint(.gray)
                         }
                 }
             }
@@ -157,7 +166,8 @@ struct AgentRow: View {
         } else if agent.state == "needsYou" || agent.state == "done" {
             Text(shortAgo(agent.lastChange, now: now))
                 .font(.caption.weight(.semibold).monospacedDigit())
-                .foregroundStyle(agent.state == "needsYou" ? AnyShapeStyle(Theme.emberText) : AnyShapeStyle(.secondary))
+                .foregroundStyle(agent.state == "needsYou" ? AnyShapeStyle(Theme.emberText)
+                                 : agent.state == "done" ? AnyShapeStyle(Theme.done) : AnyShapeStyle(.secondary))
         }
     }
 }

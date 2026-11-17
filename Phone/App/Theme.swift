@@ -8,6 +8,10 @@ enum Theme {
         ? UIColor(red: 1.0, green: 0.62, blue: 0.36, alpha: 1)
         : UIColor(red: 0.80, green: 0.36, blue: 0.08, alpha: 1) })
     static let accent = emberText
+    /// Finished, waiting on your next prompt.
+    static let done = Color(UIColor { $0.userInterfaceStyle == .dark
+        ? UIColor(red: 0.30, green: 0.84, blue: 0.52, alpha: 1)
+        : UIColor(red: 0.10, green: 0.56, blue: 0.30, alpha: 1) })
 }
 
 /// A small rounded tile with the agent's state, like the strip's.
@@ -18,7 +22,8 @@ struct StateGlyph: View {
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
-                .fill(agent.state == "needsYou" ? Theme.ember.opacity(0.18) : Color(.tertiarySystemFill))
+                .fill(agent.state == "needsYou" ? Theme.ember.opacity(0.18)
+                      : agent.state == "done" ? Theme.done.opacity(0.16) : Color(.tertiarySystemFill))
             glyph
         }
         .frame(width: size, height: size)
@@ -31,7 +36,7 @@ struct StateGlyph: View {
         case "needsYou":
             PulseDot(color: Theme.ember).frame(width: size * 0.3, height: size * 0.3)
         case "done":
-            symbol("checkmark", weight: .bold)
+            symbol("checkmark", weight: .bold, color: Theme.done)
         case "working" where agent.isWaitingOnWork:
             symbol("hourglass")
         case "working":
@@ -43,10 +48,10 @@ struct StateGlyph: View {
         }
     }
 
-    private func symbol(_ name: String, weight: Font.Weight = .semibold) -> some View {
+    private func symbol(_ name: String, weight: Font.Weight = .semibold, color: Color? = nil) -> some View {
         Image(systemName: name)
             .font(.system(size: size * 0.4, weight: weight))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(color.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary))
     }
 }
 

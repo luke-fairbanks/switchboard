@@ -10,6 +10,16 @@ struct MarkedChat {
     let host: HostApp?
 }
 
+/// A Claude chat with activity since you last opened it.
+struct UnseenChat: Equatable {
+    let sessionID: String
+    let localID: String
+    let title: String?
+    let cwd: String
+    let host: HostApp?
+    let lastActivity: Date
+}
+
 /// Reads which chats you marked unread in each Claude desktop app (every profile, e.g. Claude and
 /// Claude Micro). The app keeps the list in its web storage under "epitaxy-unread-v1"; chats you
 /// mark by hand are its `explicitUnreadIds`. Read-only: Switchboard never writes to the app's data.
@@ -99,6 +109,84 @@ final class UnreadWatcher {
             }
         }
         return nil
+    }
+
+    // MARK: Unseen chats
+
+    struct ChatHead: Equatable {
+        var sessionID: String
+        var title: String?
+        var cwd: String
+        var archived: Bool
+        var lastActivity: Date?
+        var lastFocused: Date?
+        /// Set on runs of a scheduled task.
+        var scheduledTask: String?
+    }
+
+    private var heads: [String: (modified: Date, head: ChatHead)] = [:]
+    private var profilesCache: (at: Date, list: [ClaudeProfile]) = (.distantPast, [])
+
+    /// Chats with activity since you last opened them, from each profile's list of the signed-in
+    /// account's chats, active after `cutoff`. A chat listed in two profiles counts as seen when
+    /// opened in either. Of a scheduled task's runs, only the newest counts. Each file is read only
+    /// when it changes.
+    func unseenChats(since cutoff: Date) -> [UnseenChat] {
+        if Date().timeIntervalSince(profilesCache.at) > 60 { profilesCache = (Date(), ChatMirror.profiles()) }
+        let hosts = cachedHosts()
+        var chats: [(head: ChatHead, chat: UnseenChat)] = []
+        var focused: [String: Date] = [:]
+        for profile in profilesCache.list {
+            let host = hosts[Self.normalized(profile.path)]
+            let files = (try? FileManager.default.contentsOfDirectory(at: profile.chatsDir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+            for file in files where file.lastPathComponent.hasPrefix("local_") && file.pathExtension == "json" {
+                // A file changes whenever its chat does, so an old one has nothing new.
+                let modified = Self.modified(file)
+                guard modified > cutoff else { continue }
+                let head: ChatHead
+                if let cached = heads[file.path], cached.modified == modified {
+                    head = cached.head
+                } else {
+                    // A busy chat's file can be caught half-written; try again next time.
+                    guard let read = Self.readHead(file) else { continue }
+                    heads[file.path] = (modified, read)
+                    head = read
+                }
+                if let seen = head.lastFocused { focused[head.sessionID] = max(focused[head.sessionID] ?? .distantPast, seen) }
+                guard !head.archived, let activity = head.lastActivity, activity > cutoff else { continue }
+                chats.append((head, UnseenChat(sessionID: head.sessionID, localID: file.deletingPathExtension().lastPathComponent,
+                                               title: head.title, cwd: head.cwd, host: host, lastActivity: activity)))
+            }
+        }
+        return Self.unseen(chats, focused: focused)
+    }
+
+    /// The newest listing of each conversation that has activity after it was last opened (a couple
+    /// of seconds' slack: opening a chat touches both times), keeping only a scheduled task's newest run.
+    static func unseen(_ chats: [(head: ChatHead, chat: UnseenChat)], focused: [String: Date]) -> [UnseenChat] {
+        var newest: [String: (head: ChatHead, chat: UnseenChat)] = [:]
+        for item in chats where item.chat.lastActivity > (newest[item.chat.sessionID]?.chat.lastActivity ?? .distantPast) {
+            newest[item.chat.sessionID] = item
+        }
+        var latestRun: [String: Date] = [:]
+        for item in newest.values {
+            guard let task = item.head.scheduledTask else { continue }
+            latestRun[task] = max(latestRun[task] ?? .distantPast, item.chat.lastActivity)
+        }
+        return newest.values.filter { item in
+            if let task = item.head.scheduledTask, item.chat.lastActivity < latestRun[task] ?? .distantPast { return false }
+            return item.chat.lastActivity > (focused[item.chat.sessionID] ?? .distantPast).addingTimeInterval(2)
+        }.map(\.chat).sorted { $0.lastActivity < $1.lastActivity }
+    }
+
+    static func readHead(_ file: URL) -> ChatHead? {
+        guard let data = try? Data(contentsOf: file),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let session = obj["cliSessionId"] as? String else { return nil }
+        func date(_ key: String) -> Date? { (obj[key] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) } }
+        return ChatHead(sessionID: session, title: obj["title"] as? String, cwd: obj["cwd"] as? String ?? NSHomeDirectory(),
+                        archived: obj["isArchived"] as? Bool ?? false, lastActivity: date("lastActivityAt"),
+                        lastFocused: date("lastFocusedAt"), scheduledTask: obj["scheduledTaskId"] as? String)
     }
 
     // MARK: Opening a chat

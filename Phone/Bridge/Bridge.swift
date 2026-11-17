@@ -241,7 +241,8 @@ final class Bridge {
                 waits: (a["waits"] as? [String] ?? []).map(waitText),
                 lastChange: Date(timeIntervalSince1970: a["lastChange"] as? Double ?? 0),
                 snoozedUntil: (a["snoozedUntil"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) },
-                inInbox: a["inInbox"] as? Bool ?? false)
+                inInbox: a["inInbox"] as? Bool ?? false,
+                pinned: a["pinned"] as? Bool)
         }
         return PhoneSnapshot(mac: state["mac"] as? String ?? "Mac", agents: agents, updatedAt: Date(), online: true,
                              applied: Array(applied.suffix(100)))

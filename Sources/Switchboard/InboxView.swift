@@ -303,6 +303,9 @@ struct AgentRow: View {
                     Text(agent.label)
                         .font(.system(size: 13, weight: .semibold))
                         .lineLimit(1)
+                    if agent.isPinned {
+                        Image(systemName: "pin.fill").font(.system(size: 9.5)).foregroundStyle(.secondary).help("Pinned")
+                    }
                     if let host = agent.hostApp { HostTag(name: host.name) }
                     Spacer(minLength: 4)
                     Text(shortAgo(agent.lastChange, now: now))
@@ -465,6 +468,12 @@ struct AgentDetailView: View {
                     .controlSize(.small)
                 }
                 continueButton
+                Button { store.togglePin(agent.id) } label: {
+                    Label(agent.isPinned ? "Unpin" : "Pin", systemImage: agent.isPinned ? "pin.slash" : "pin")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help(agent.isPinned ? "Stop always listing it" : "Always list it on the strip, under Pinned")
                 if agent.inInbox && agent.state == .done {
                     Button { store.clear(agent.id) } label: {
                         Label("Mark as seen", systemImage: "checkmark")

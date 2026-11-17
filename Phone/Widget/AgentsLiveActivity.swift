@@ -68,6 +68,7 @@ struct AgentsLiveActivity: Widget {
 enum Palette {
     static let ember = Color(red: 1.0, green: 0.54, blue: 0.24)
     static let tab = Color(red: 0.07, green: 0.075, blue: 0.09)
+    static let done = Color(red: 0.30, green: 0.84, blue: 0.52)
 }
 
 private struct LockScreenView: View {
@@ -167,7 +168,7 @@ private struct RowView: View {
     private var glyph: some View {
         switch row.state {
         case "needsYou": Circle().fill(Palette.ember).frame(width: 8, height: 8)
-        case "done": Image(systemName: "checkmark").font(.caption2.weight(.bold)).foregroundStyle(.white.opacity(0.8))
+        case "done": Image(systemName: "checkmark").font(.caption2.weight(.bold)).foregroundStyle(Palette.done)
         case "waiting": Image(systemName: "hourglass").font(.caption2.weight(.semibold)).foregroundStyle(.white.opacity(0.6))
         default: Image(systemName: "circle.dotted").font(.caption2.weight(.semibold)).foregroundStyle(.white.opacity(0.6))
         }

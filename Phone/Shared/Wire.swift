@@ -56,7 +56,10 @@ struct PhoneAgent: Codable, Identifiable, Hashable {
     var lastChange: Date
     var snoozedUntil: Date?
     var inInbox: Bool
+    /// Pinned on the Mac: listed first, whatever its state. Missing from older snapshots.
+    var pinned: Bool?
 
+    var isPinned: Bool { pinned == true }
     var isWaitingOnWork: Bool { state == "working" && !waits.isEmpty }
 }
 
@@ -73,7 +76,7 @@ struct PhoneSnapshot: Codable {
 
 /// Something you did on the phone, for the Mac to apply.
 struct PhoneCommand: Codable, Identifiable, Hashable {
-    enum Action: String, Codable { case seen, snooze, unsnooze, note }
+    enum Action: String, Codable { case seen, snooze, unsnooze, note, pin, unpin }
 
     var id = UUID().uuidString
     var agent: String

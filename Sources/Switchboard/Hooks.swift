@@ -18,6 +18,9 @@ struct HookEvent {
     var notificationType: String?
     var lastAssistantMessage: String?
     var prompt: String?
+    /// Why a session ended: "clear" (/clear), "logout", "prompt_input_exit", or "other" (its app
+    /// ended the process).
+    var reason: String?
     /// How the agent was started: "cli", "claude-desktop", "sdk-cli" (claude -p), "sdk-ts"…
     var entrypoint: String?
 
@@ -49,6 +52,7 @@ struct HookEvent {
         notificationType = string("notification_type")
         lastAssistantMessage = string("last_assistant_message", "last-assistant-message")
         prompt = string("prompt")
+        reason = string("reason")
         entrypoint = headers["x-entrypoint"].flatMap { $0.isEmpty ? nil : $0 }
     }
 

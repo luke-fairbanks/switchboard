@@ -9,6 +9,8 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(Agent.firstLine("> quoted"), "quoted")
         XCTAssertEqual(Agent.firstLine("plain"), "plain")
         XCTAssertEqual(Agent.firstLine("   "), "")
+        XCTAssertEqual(Agent.firstLine("```\n**Yesterday**\n- shipped"), "Yesterday")
+        XCTAssertEqual(Agent.firstLine("```swift\nlet x = 1\n```"), "let x = 1")
     }
 
     func testInjectedPrompts() {

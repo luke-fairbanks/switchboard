@@ -46,6 +46,8 @@ final class CloudStore: ObservableObject {
                 agents[i].snoozedUntil = nil
             case .note:
                 agents[i].note = command.text.flatMap { $0.isEmpty ? nil : $0 }
+            case .pin, .unpin:
+                agents[i].pinned = command.action == .pin
             }
         }
         return agents
@@ -162,11 +164,11 @@ final class CloudStore: ObservableObject {
         let now = Date()
         func agent(_ id: String, _ label: String, _ state: String, _ summary: String, host: String = "Claude",
                    folder: String, ago: TimeInterval, question: String? = nil, options: [String] = [],
-                   waits: [String] = [], message: String? = nil, note: String? = nil) -> PhoneAgent {
+                   waits: [String] = [], message: String? = nil, note: String? = nil, pinned: Bool = false) -> PhoneAgent {
             PhoneAgent(id: id, label: label, kind: "claude", state: state, summary: summary, host: host, folder: folder,
                        question: question, options: options, notice: nil, lastMessage: message, note: note, waits: waits,
                        lastChange: now.addingTimeInterval(-ago), snoozedUntil: nil,
-                       inInbox: state == "needsYou" || state == "done")
+                       inInbox: state == "needsYou" || state == "done", pinned: pinned)
         }
         snapshot = PhoneSnapshot(mac: "Luke's MacBook Pro", agents: [
             agent("1", "Calendar sharing migration", "needsYou", "Should imported calendars stay private by default?",
@@ -177,7 +179,8 @@ final class CloudStore: ObservableObject {
                   folder: "EaveSide", ago: 900,
                   message: "Merged **PR 9446** to staging; the deploy is live.\n\n1. Storybook passed on the third run\n2. Staging serves the new build"),
             agent("3", "Redesign My Account settings", "working", "Waiting on: Merge PR 9450 when green, then follow the staging deploy",
-                  folder: "EaveSide", ago: 300, waits: ["Merge PR 9450 when green, then follow the staging deploy"]),
+                  folder: "EaveSide", ago: 300, waits: ["Merge PR 9450 when green, then follow the staging deploy"],
+                  pinned: true),
             agent("4", "Weekly schedule audit", "working", "Editing ScheduleGrid.tsx", host: "Claude Micro",
                   folder: "summit-scheduler", ago: 60),
             agent("5", "Switchboard iPhone app", "working", "Building the bridge", folder: "switchboard", ago: 30,

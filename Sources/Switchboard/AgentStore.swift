@@ -19,6 +19,35 @@ final class AgentStore: ObservableObject {
     private var snoozes: [String: Date] = [:]
     private static let notesURL = HookInstaller.directory.appendingPathComponent("notes.json")
     private static let snoozesURL = HookInstaller.directory.appendingPathComponent("snoozes.json")
+    /// Chats you pinned, by pin key, with what's needed to list one Switchboard has stopped tracking.
+    private var pins: [String: Pin] = [:]
+    private static let pinsURL = HookInstaller.directory.appendingPathComponent("pins.json")
+
+    struct Pin: Codable, Equatable {
+        var agentID: String
+        var kind: AgentKind
+        var cwd: String
+        var title: String?
+        var sessionID: String?
+        var appSessionID: String?
+        var hostApp: HostApp?
+        var pinnedAt: Date
+    }
+
+    /// Unseen Claude chats you marked seen here, by session id, with when: they don't come back
+    /// unless they have activity after that.
+    private var dismissedUnseen: [String: Date] = [:]
+    private static let dismissedURL = HookInstaller.directory.appendingPathComponent("dismissed.json")
+
+    /// Also show Claude chats with activity you haven't opened that hooks didn't report (Switchboard
+    /// wasn't running, or dropped them).
+    static var showUnseen: Bool {
+        get { UserDefaults.standard.object(forKey: "showUnseen") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "showUnseen") }
+    }
+    /// How far back an unseen chat can be.
+    static let unseenWindow: TimeInterval = 24 * 3600
+    private var polls = 0
 
     /// Called when an agent starts needing the user or finishes.
     var onAttention: ((Agent) -> Void)?
@@ -82,6 +111,8 @@ final class AgentStore: ObservableObject {
     func start() {
         notes = Self.load(Self.notesURL) ?? [:]
         snoozes = Self.load(Self.snoozesURL) ?? [:]
+        pins = Self.migratedPins(Self.load(Self.pinsURL) ?? [:])
+        dismissedUnseen = (Self.load(Self.dismissedURL) as [String: Date]? ?? [:]).filter { Date().timeIntervalSince($0.value) < 2 * 86400 }
         refreshHookStatus()
         restore()
         poll()
@@ -106,13 +137,18 @@ final class AgentStore: ObservableObject {
         let apps = claudeApps
         let finished = byID.values.filter { $0.state == .done && $0.hostApp?.isClaudeDesktop == true }
             .compactMap(\.appSessionID)
+        // Every ninth second or so: the chat lists change with every message.
+        polls += 1
+        let scanUnseen = Self.showUnseen && polls % 6 == 1
         pollQueue.async { [weak self] in
             let marked = apps.markedChats()
             let focused = finished.isEmpty ? [:] : apps.lastFocused(finished)
+            let unseen = scanUnseen ? apps.unseenChats(since: Date().addingTimeInterval(-Self.unseenWindow)) : nil
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.applyMarked(marked)
+                    if let unseen { self.applyUnseen(unseen) }
                     self.clearSeen(focused)
                     self.settleWaits()
                     self.prune()
@@ -157,27 +193,165 @@ final class AgentStore: ObservableObject {
         }
     }
 
-    /// Agents leave when their process exits (the chat was closed), or after a long silence
-    /// if we never learned their process. Marked chats stay until they're unmarked.
     private func prune() {
         let now = Date()
         var changed = false
         for (id, agent) in byID {
-            let silence = agent.lastHookAt.map { now.timeIntervalSince($0) } ?? 0
-            let gone = agent.agentPID.map { !HostApp.isAlive($0) } ?? false
-            if gone && agent.markedUnread {
-                byID[id]?.agentPID = nil
-                byID[id]?.state = .idle
-                changed = true
+            let alive = agent.agentPID.map(HostApp.isAlive)
+            switch Self.fate(of: agent, processAlive: alive, now: now) {
+            case .keep:
                 continue
-            }
-            if gone || silence > 24 * 3600 || (silence > 4 * 3600 && agent.state != .needsYou && agent.waits.isEmpty) {
+            case .drop:
                 byID.removeValue(forKey: id)
-                changed = true
+                log("dropped \(id.dropFirst("session:".count).prefix(8)) (\(agent.state.rawValue))")
+            case .processEnded:
+                byID[id]?.agentPID = nil
+                if agent.markedUnread { byID[id]?.state = .idle }
+            case .stopped:
+                stop(id, at: now)
             }
+            changed = true
         }
+        if dropDuplicates() { changed = true }
+        if restorePinned() { changed = true }
         if changed { scheduleSave() }
         publish()
+    }
+
+    /// The Claude app sometimes carries a chat on in a new session (same chat, new session id); the
+    /// old session's entry is then a stale copy. Keeps the one that spoke last.
+    private func dropDuplicates() -> Bool {
+        let stale = Self.staleCopies(Array(byID.values))
+        stale.forEach { byID.removeValue(forKey: $0) }
+        return !stale.isEmpty
+    }
+
+    /// Older entries for the same chat in the same app. Each profile's copy of a shared chat is its
+    /// own chat (they go separate ways once both are used), so only copies within one app count.
+    nonisolated static func staleCopies(_ agents: [Agent]) -> [String] {
+        let known = agents.filter { $0.appSessionID != nil && $0.hostApp != nil }
+        return Dictionary(grouping: known, by: \.chatKey).values.filter { $0.count > 1 }.flatMap { copies in
+            let newest = copies.max { ($0.lastHookAt ?? $0.lastChange) < ($1.lastHookAt ?? $1.lastChange) }!
+            return copies.filter { $0.id != newest.id }.map(\.id)
+        }
+    }
+
+    /// Pins saved by the first version were keyed by the chat id alone; add the app they were pinned in.
+    private static func migratedPins(_ saved: [String: Pin]) -> [String: Pin] {
+        var pins: [String: Pin] = [:]
+        for (key, pin) in saved {
+            if key.hasPrefix("local_"), let app = pin.hostApp?.bundlePath {
+                pins[app + "#" + key] = pin
+            } else {
+                pins[key] = pin
+            }
+        }
+        return pins
+    }
+
+    /// The pin for an agent: under its chat key, or, while that key is still settling (the app's
+    /// chat id or the app turns up after pinning), the pin made for this very agent.
+    private func pin(for agent: Agent) -> (key: String, pin: Pin)? {
+        if let pin = pins[agent.pinKey] { return (agent.pinKey, pin) }
+        return pins.first { $0.value.agentID == agent.id }.map { ($0.key, $0.value) }
+    }
+
+    /// A pinned chat Switchboard isn't tracking (you cleared it, or it was never heard from since a
+    /// restart) is listed again, quietly, from what the pin remembers.
+    private func restorePinned() -> Bool {
+        let tracked = Set(byID.values.map(\.pinKey))
+        var added = false
+        for (key, pin) in pins where !tracked.contains(key) && byID[pin.agentID] == nil {
+            var agent = Agent(id: pin.agentID, kind: pin.kind, cwd: pin.cwd)
+            agent.sessionID = pin.sessionID
+            agent.appSessionID = pin.appSessionID
+            agent.title = pin.title
+            agent.hostApp = pin.hostApp
+            agent.transcriptPath = pin.sessionID.flatMap { Self.claudeLog(cwd: pin.cwd, session: $0) }
+            agent.lastChange = pin.pinnedAt
+            agent.pinnedAt = pin.pinnedAt
+            byID[agent.id] = agent
+            if agent.transcriptPath != nil { loadLastMessage(agent.id, thenNotify: false) }
+            added = true
+        }
+        return added
+    }
+
+    func togglePin(_ id: String) {
+        guard let agent = byID[id] else { return }
+        setPinned(id, !agent.isPinned)
+    }
+
+    func setPinned(_ id: String, _ on: Bool) {
+        guard let agent = byID[id] else { return }
+        if on {
+            pins[agent.pinKey] = Pin(agentID: agent.id, kind: agent.kind, cwd: agent.cwd, title: agent.title,
+                                     sessionID: agent.sessionID, appSessionID: agent.appSessionID,
+                                     hostApp: agent.hostApp, pinnedAt: Date())
+        } else {
+            pins.removeValue(forKey: agent.pinKey)
+            // Also one made before its chat key settled.
+            pins = pins.filter { $0.value.agentID != agent.id }
+        }
+        publish()
+        save(pins, to: Self.pinsURL)
+    }
+
+    enum Fate: Equatable {
+        case keep
+        case drop
+        /// Its process ended but the chat stays; forget the process.
+        case processEnded
+        /// Its process ended mid-turn: it won't finish this turn.
+        case stopped
+    }
+
+    /// Whether a chat stays on the strip. Finished work stays until you've seen it (opened it in its
+    /// app, or marked it seen), overnight and after the app ends its process, which the Claude app
+    /// does to some finished chats. A chat whose process still runs stays however quiet it is. One
+    /// you've seen leaves when its process ends or after 4 quiet hours. Anything goes after 3 days
+    /// without a word. `processAlive` is nil when the process isn't known (terminals, some Codex runs).
+    nonisolated static func fate(of agent: Agent, processAlive: Bool?, now: Date = Date()) -> Fate {
+        let fate = unpinnedFate(of: agent, processAlive: processAlive, now: now)
+        // A pinned chat stays listed whatever happens to it.
+        guard agent.isPinned, fate == .drop else { return fate }
+        return processAlive == false ? .processEnded : .keep
+    }
+
+    private nonisolated static func unpinnedFate(of agent: Agent, processAlive: Bool?, now: Date) -> Fate {
+        // A chat found in the Claude app's unseen list has never reported in; its last change counts.
+        let silence = now.timeIntervalSince(agent.lastHookAt ?? agent.lastChange)
+        if agent.markedUnread { return processAlive == false ? .processEnded : .keep }
+        if silence > 3 * 86400 { return .drop }
+        switch agent.state {
+        case .done:
+            return processAlive == false ? .processEnded : .keep
+        case .working, .needsYou:
+            if let processAlive { return processAlive ? .keep : .stopped }
+            // Without a process to check, a long silence is the only sign it's gone.
+            if agent.state == .needsYou || !agent.waits.isEmpty { return silence > 86400 ? .drop : .keep }
+            return silence > 6 * 3600 ? .drop : .keep
+        case .idle, .marked:
+            return processAlive == false || silence > 4 * 3600 ? .drop : .keep
+        }
+    }
+
+    /// Its process ended while it was working or waiting on you (its app quit or restarted). It
+    /// stays, as finished work to look at, without a notification: it may just need resuming.
+    private func stop(_ id: String, at date: Date) {
+        guard var agent = byID[id] else { return }
+        agent.agentPID = nil
+        agent.lastMessage = agent.state == .needsYou ? "Stopped while waiting on you (its process ended)"
+                                                     : "Stopped before it finished (its process ended)"
+        agent.state = .done
+        agent.hookQuestion = nil
+        agent.notice = nil
+        agent.activity = nil
+        agent.waits = []
+        agent.lastChange = date
+        agent.dismissedAt = nil
+        byID[id] = agent
+        log("stopped \(id.dropFirst("session:".count).prefix(8)): its process ended")
     }
 
     // MARK: Hooks
@@ -207,6 +381,13 @@ final class AgentStore: ObservableObject {
         agent.sessionID = session
         if let path = event.transcriptPath { agent.transcriptPath = path }
         if let cwd = event.cwd { agent.cwd = cwd }
+        // The other Claude app opening or closing a shared chat isn't this chat moving: while the
+        // process this chat runs in is alive, its starting and ending there change nothing here.
+        if let process, let own = agent.agentPID, process != own, HostApp.isAlive(own),
+           ["SessionStart", "SessionEnd"].contains(event.name) {
+            log("ignored \(event.name) from another app's process for \(session.prefix(8))")
+            return
+        }
         // A new process for a known chat means it was reopened, maybe in another app: follow it.
         if let pid = event.pid, agent.hostApp == nil || (process != nil && process != agent.agentPID) {
             agent.hostApp = HostApp.resolve(from: pid)
@@ -298,7 +479,18 @@ final class AgentStore: ObservableObject {
         case "Interrupt":
             new = .idle
         case "SessionEnd":
-            byID.removeValue(forKey: id)
+            // You cleared the chat or quit it yourself: it's done with. Otherwise its app ended the
+            // process (the Claude app does this to some finished chats), and the usual rules decide:
+            // finished work you haven't seen stays.
+            if ["clear", "logout", "prompt_input_exit"].contains(event.reason ?? "") || Self.fate(of: agent, processAlive: false) == .drop {
+                byID.removeValue(forKey: id)
+            } else if Self.fate(of: agent, processAlive: false) == .stopped {
+                byID[id] = agent
+                stop(id, at: Date())
+            } else {
+                agent.agentPID = nil
+                byID[id] = agent
+            }
             publish()
             scheduleSave()
             return
@@ -418,14 +610,9 @@ final class AgentStore: ObservableObject {
             if agent.title == nil, let title = chat.title { agent.title = title; changed = true }
             if agent.hostApp == nil, let host = chat.host { agent.hostApp = host; changed = true }
             var needsMessage = false
-            if agent.transcriptPath == nil {
-                // Claude Code keeps each chat's log at ~/.claude/projects/<cwd, non-alphanumerics as "-">/<session>.jsonl.
-                let folder = chat.cwd.replacingOccurrences(of: "[^A-Za-z0-9]", with: "-", options: .regularExpression)
-                let path = "\(NSHomeDirectory())/.claude/projects/\(folder)/\(chat.sessionID).jsonl"
-                if FileManager.default.fileExists(atPath: path) {
-                    agent.transcriptPath = path
-                    needsMessage = agent.lastMessage == nil
-                }
+            if agent.transcriptPath == nil, let path = Self.claudeLog(cwd: chat.cwd, session: chat.sessionID) {
+                agent.transcriptPath = path
+                needsMessage = agent.lastMessage == nil
             }
             byID[id] = agent
             if needsMessage { loadLastMessage(id, thenNotify: false) }
@@ -440,6 +627,50 @@ final class AgentStore: ObservableObject {
             changed = true
         }
         if changed { publish() }
+    }
+
+    /// Claude Code keeps each chat's log at ~/.claude/projects/<cwd, non-alphanumerics as "-">/<session>.jsonl.
+    nonisolated static func claudeLog(cwd: String, session: String) -> String? {
+        let folder = cwd.replacingOccurrences(of: "[^A-Za-z0-9]", with: "-", options: .regularExpression)
+        let path = "\(NSHomeDirectory())/.claude/projects/\(folder)/\(session).jsonl"
+        return FileManager.default.fileExists(atPath: path) ? path : nil
+    }
+
+    /// Claude chats with activity you haven't opened that Switchboard didn't hear about: it wasn't
+    /// running, or an older version dropped them. They show as finished work, without a
+    /// notification, and leave once you open them (or mark them seen here).
+    private func applyUnseen(_ chats: [UnseenChat]) {
+        var added = false
+        for chat in chats {
+            let id = "session:\(chat.sessionID)"
+            guard byID[id] == nil else { continue }
+            if let dismissed = dismissedUnseen[chat.sessionID], dismissed >= chat.lastActivity { continue }
+            var agent = Agent(id: id, kind: .claude, cwd: chat.cwd)
+            agent.sessionID = chat.sessionID
+            agent.appSessionID = chat.localID
+            agent.title = chat.title
+            agent.hostApp = chat.host
+            agent.transcriptPath = Self.claudeLog(cwd: chat.cwd, session: chat.sessionID)
+            agent.state = .done
+            agent.firstSeen = chat.lastActivity
+            agent.lastChange = chat.lastActivity
+            byID[id] = agent
+            if agent.transcriptPath != nil { loadLastMessage(id, thenNotify: false) }
+            log("unseen in Claude: \(chat.sessionID.prefix(8)) \(chat.title?.prefix(40) ?? "")")
+            added = true
+        }
+        if added {
+            publish()
+            scheduleSave()
+        }
+    }
+
+    /// Remembers that you've seen a chat here, so the Claude app's unseen list doesn't bring it back.
+    private func dismissUnseen(_ agent: Agent) {
+        guard let session = agent.sessionID, agent.kind == .claude else { return }
+        dismissedUnseen[session] = Date()
+        dismissedUnseen = dismissedUnseen.filter { Date().timeIntervalSince($0.value) < 2 * 86400 }
+        save(dismissedUnseen, to: Self.dismissedURL)
     }
 
     // MARK: Notes and snoozes
@@ -486,7 +717,7 @@ final class AgentStore: ObservableObject {
         for (id, agent) in byID where agent.state == .done {
             byID[id]?.state = .idle
             byID[id]?.lastChange = Date()
-            _ = agent
+            dismissUnseen(agent)
         }
         publish()
         scheduleSave()
@@ -552,6 +783,7 @@ final class AgentStore: ObservableObject {
             list[i].label = counts[base, default: 0] > 1 ? "\(base) \(seen[base]!)" : base
             list[i].note = notes[list[i].id]
             list[i].snoozedUntil = snoozes[list[i].id]
+            list[i].pinnedAt = pin(for: list[i])?.pin.pinnedAt
             byID[list[i].id] = list[i]
         }
         if list != agents { agents = list }
@@ -573,6 +805,8 @@ final class AgentStore: ObservableObject {
             unsnooze(id)
         case "note":
             setNote(id, args["text"] as? String ?? "")
+        case "pin", "unpin":
+            setPinned(id, args["action"] as? String == "pin")
         default:
             return false
         }
@@ -586,6 +820,7 @@ final class AgentStore: ObservableObject {
         if agent.state == .done {
             agent.state = .idle
             agent.lastChange = Date()
+            dismissUnseen(agent)
         } else {
             agent.dismissedAt = Date()
         }
@@ -750,6 +985,22 @@ final class AgentStore: ObservableObject {
     }
 
     private func saveAgents() {
+        // Keep each pin's details current (titles change, the app's chat id turns up later).
+        var pinsChanged = false
+        for agent in byID.values where agent.isPinned {
+            guard let (key, found) = pin(for: agent) else { continue }
+            var pin = found
+            let old = pin
+            pin.agentID = agent.id
+            pin.title = agent.title ?? pin.title
+            pin.sessionID = agent.sessionID ?? pin.sessionID
+            pin.appSessionID = agent.appSessionID ?? pin.appSessionID
+            pin.hostApp = agent.hostApp ?? pin.hostApp
+            if key != agent.pinKey { pins.removeValue(forKey: key) }
+            pins[agent.pinKey] = pin
+            if pin != old || key != agent.pinKey { pinsChanged = true }
+        }
+        if pinsChanged { save(pins, to: Self.pinsURL) }
         let saved = byID.values.filter { !$0.fromMark }.map {
             Saved(id: $0.id, kind: $0.kind, cwd: $0.cwd, sessionID: $0.sessionID, appSessionID: $0.appSessionID,
                   transcriptPath: $0.transcriptPath, hostApp: $0.hostApp, title: $0.title, agentPID: $0.agentPID,
@@ -778,8 +1029,6 @@ final class AgentStore: ObservableObject {
         guard let saved: [Saved] = Self.load(Self.saveURL) else { return }
         // tmux agents from older versions ("tmux:%N") aren't tracked anymore.
         for s in saved where s.id.hasPrefix("session:") {
-            // Skip chats that closed while Switchboard wasn't running.
-            if let pid = s.agentPID, !HostApp.isAlive(pid) { continue }
             // Codex background runs saved by older versions: a real thread's log is named after it.
             if s.kind == .codex, let session = s.sessionID, s.transcriptPath?.contains(session) != true { continue }
             var agent = Agent(id: s.id, kind: s.kind, cwd: s.cwd)
@@ -803,6 +1052,8 @@ final class AgentStore: ObservableObject {
             agent.lastChange = s.lastChange
             agent.lastHookAt = s.lastHookAt
             agent.waits = s.waits ?? []
+            // Its process may have ended while Switchboard wasn't running; the next prune decides
+            // (finished work stays, chats you've seen go).
             byID[s.id] = agent
             // Waits from before a restart were already reminded about; start the half-hour clock over.
             if agent.state == .needsYou { reminded[s.id] = Date() }
@@ -844,6 +1095,7 @@ final class AgentStore: ObservableObject {
             if let n = a.notice { d["notice"] = n }
             if let m = a.lastMessage { d["lastMessage"] = String(m.prefix(3000)) }
             if let n = a.note { d["note"] = n }
+            if a.isPinned { d["pinned"] = true }
             if !a.waits.isEmpty { d["waits"] = a.waits.map { "\($0.kind.rawValue): \($0.label)" } }
             if let s = a.snoozedUntil { d["snoozedUntil"] = ISO8601DateFormatter().string(from: s) }
             if let l = a.appSessionID { d["appSessionID"] = l }

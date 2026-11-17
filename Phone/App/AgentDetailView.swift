@@ -145,6 +145,9 @@ struct AgentDetailView: View {
             } else {
                 Button { snoozing = true } label: { Label("Snooze", systemImage: "moon.zzz") }
             }
+            Button { cloud.send(PhoneCommand(agent: agent.id, action: agent.isPinned ? .unpin : .pin)) } label: {
+                Label(agent.isPinned ? "Unpin" : "Pin", systemImage: agent.isPinned ? "pin.slash" : "pin")
+            }
             Button {
                 draft = agent.note ?? ""
                 editingNote = true

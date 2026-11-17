@@ -104,8 +104,11 @@ enum EdgeMetrics {
 /// Which agents the strip lists, and in what order, given how many rows fit on the display.
 /// Shared by the view and the keyboard so both agree on what's on screen.
 struct StripLayout {
+    /// Chats you pinned, oldest pin first, whatever their state: always listed while the strip is
+    /// open, and on the closed tab too while they need you, finished or are working.
+    let pinned: [Agent]
     /// What the closed tab shows: agents that need you, finished, or are working. Idle and snoozed
-    /// ones stay out.
+    /// ones stay out, and pinned ones are listed under Pinned instead.
     let active: [Agent]
     /// Active agents that fit; when they don't all fit, the last slot becomes "+N more".
     let rows: [Agent]
@@ -116,12 +119,15 @@ struct StripLayout {
 
     @MainActor
     init(store: AgentStore, maxRows: Int) {
-        active = store.byPriority.filter { ![.idle, .marked].contains($0.displayState) && !$0.isSnoozed }
-        let allMarked = store.agents.filter { $0.displayState == .marked && !$0.isSnoozed }
+        pinned = store.agents.filter(\.isPinned).sorted { ($0.pinnedAt ?? .distantPast) < ($1.pinnedAt ?? .distantPast) }
+        active = store.byPriority.filter { !$0.isPinned && ![.idle, .marked].contains($0.displayState) && !$0.isSnoozed }
+        let allMarked = store.agents.filter { !$0.isPinned && $0.displayState == .marked && !$0.isSnoozed }
             .sorted { $0.lastChange > $1.lastChange }
-        rows = active.count > maxRows ? Array(active.prefix(maxRows - 1)) : active
+        // Pinned chats come first and always get their rows.
+        let budget = max(2, maxRows - pinned.count)
+        rows = active.count > budget ? Array(active.prefix(budget - 1)) : active
         hidden = active.count - rows.count
-        let room = maxRows - (active.isEmpty ? 1 : rows.count + (hidden > 0 ? 1 : 0))
+        let room = budget - (active.isEmpty ? 1 : rows.count + (hidden > 0 ? 1 : 0))
         marked = allMarked.count > room ? Array(allMarked.prefix(max(0, room - 1))) : allMarked
         hiddenMarked = room > 0 ? allMarked.count - marked.count : 0
     }
@@ -129,7 +135,12 @@ struct StripLayout {
     var waiting: [Agent] { rows.filter { $0.displayState == .needsYou || $0.displayState == .done } }
     var working: [Agent] { rows.filter { $0.displayState == .working } }
     /// Rows in the order they appear, for the keyboard.
-    var ordered: [Agent] { waiting + working + marked }
+    var ordered: [Agent] { pinned + waiting + working + marked }
+
+    /// Nothing going on: listed only while the strip is open.
+    static func isQuiet(_ agent: Agent) -> Bool {
+        [.idle, .marked].contains(agent.displayState) || agent.isSnoozed
+    }
 }
 
 /// A menu item that runs a closure.
@@ -204,9 +215,9 @@ final class EdgeToolbarController {
     private var cancellables = Set<AnyCancellable>()
     /// Agents with a dot on the closed strip (needs you, finished, working).
     private var activeCount = 0
-    /// Chats marked unread: listed only while the strip is open.
+    /// Rows listed only while the strip is open: chats marked unread, and quiet pinned ones.
     private var markedCount = 0
-    /// Section names in the open panel ("Working", "Marked unread").
+    /// Section names in the open panel ("Pinned", "Working", "Marked unread").
     private var sectionCount = 0
     private var waitingCount = 0
     private var forceExpanded = false
@@ -329,8 +340,12 @@ final class EdgeToolbarController {
         if waiting > waitingCount { strips.values.forEach { $0.model.nudge += 1 } }
         waitingCount = waiting
         let active = agents.filter { ![.idle, .marked].contains($0.displayState) && !$0.isSnoozed }.count
-        let marked = agents.filter { $0.displayState == .marked && !$0.isSnoozed }.count
-        let sections = (agents.contains { $0.displayState == .working && !$0.isSnoozed } ? 1 : 0) + (marked > 0 ? 1 : 0)
+        let markedOnly = agents.filter { !$0.isPinned && $0.displayState == .marked && !$0.isSnoozed }.count
+        let marked = markedOnly + agents.filter { $0.isPinned && StripLayout.isQuiet($0) }.count
+        let pinned = agents.contains(where: \.isPinned)
+        let waitingUnpinned = agents.contains { !$0.isPinned && [.needsYou, .done].contains($0.displayState) && !$0.isSnoozed }
+        let sections = (agents.contains { !$0.isPinned && $0.displayState == .working && !$0.isSnoozed } ? 1 : 0)
+            + (markedOnly > 0 ? 1 : 0) + (pinned ? 1 : 0) + (pinned && waitingUnpinned ? 1 : 0)
         if active != activeCount || marked != markedCount || sections != sectionCount {
             (activeCount, markedCount, sectionCount) = (active, marked, sections)
             layoutAll()
@@ -479,6 +494,9 @@ final class EdgeToolbarController {
             guard let selected, selected.displayState == .done else { return true }
             move(1)
             store.clear(selected.id)
+        case "p":
+            guard let selected else { return true }
+            store.togglePin(selected.id)
         case "c":
             guard let selected, !handoff.targets(for: selected).isEmpty else { return true }
             endKeyboard(strip)
@@ -759,6 +777,9 @@ final class EdgeToolbarController {
 enum StripPalette {
     static let ember = Color(red: 1.0, green: 0.54, blue: 0.24)       // marks on the dark tab
     static let emberInk = Color(red: 0.85, green: 0.40, blue: 0.11)   // accent text on light glass
+    /// Finished, waiting on your next prompt: green, so it stands apart from "needs you".
+    static let done = Color(red: 0.24, green: 0.80, blue: 0.48)       // marks on the dark tab
+    static let doneInk = Color(red: 0.10, green: 0.56, blue: 0.30)    // accent on light glass
     static let ink = Color(red: 0.11, green: 0.11, blue: 0.13)
     static let ink2 = Color(red: 0.24, green: 0.24, blue: 0.27)
     static let secondary = Color(red: 0.38, green: 0.38, blue: 0.42)
@@ -782,7 +803,8 @@ struct EdgeToolbarView: View {
 
     private var expanded: Bool { model.expanded }
     private var layout: StripLayout { StripLayout(store: store, maxRows: model.maxRows) }
-    private var agents: [Agent] { layout.active }
+    /// Everything live on the strip, pinned or not: what the counts and the placeholder go by.
+    private var agents: [Agent] { layout.active + layout.pinned.filter { !StripLayout.isQuiet($0) } }
     private var idle: Int { store.agents.filter { $0.displayState == .idle && !$0.isSnoozed }.count }
     private var needsYou: Int { agents.filter { $0.displayState == .needsYou }.count }
     private var finished: Int { agents.filter { $0.displayState == .done }.count }
@@ -819,10 +841,31 @@ struct EdgeToolbarView: View {
                 header
                     .frame(height: expanded ? EdgeMetrics.header : EdgeMetrics.compactPad, alignment: .top)
                     .clipped()
+                if !layout.pinned.isEmpty {
+                    // Its own card, so the chats below don't read as pinned too.
+                    VStack(spacing: 0) {
+                        SectionLabel(title: "Pinned", expanded: expanded, onLeft: model.onLeft, symbol: "pin.fill")
+                        ForEach(layout.pinned) { agent in
+                            row(agent, now: context.date, compactHidden: StripLayout.isQuiet(agent),
+                                clear: agent.displayState == .done ? { store.clear(agent.id) } : nil)
+                        }
+                    }
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.black.opacity(0.045))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.black.opacity(0.05), lineWidth: 0.5))
+                            .padding(.horizontal, 6)
+                            .padding(.top, 3)
+                            .opacity(expanded ? 1 : 0)
+                    )
+                }
                 if agents.isEmpty {
                     EdgeRow(agent: nil, expanded: expanded, onLeft: model.onLeft, now: context.date,
                             placeholder: placeholder, placeholderSymbol: placeholderSymbol,
                             action: {}, clear: nil)
+                }
+                if !layout.pinned.isEmpty && !layout.waiting.isEmpty {
+                    SectionLabel(title: waitingTitle(layout.waiting), expanded: expanded, onLeft: model.onLeft)
                 }
                 ForEach(layout.waiting) { agent in
                     row(agent, now: context.date,
@@ -875,6 +918,7 @@ struct EdgeToolbarView: View {
                        noteEditing: model.editingID == agent.id, draft: $model.draft,
                        onEditNote: { onEditNote(agent.id) }, onFinishNote: onFinishNote,
                        onSnooze: { onSnooze(agent.id) },
+                       onPin: { store.togglePin(agent.id) },
                        onHandoff: targets.isEmpty ? nil : { onHandoff(agent.id) },
                        handoffHelp: Handoff.label(targets),
                        action: { onSelect(agent.id) }, clear: clear)
@@ -945,8 +989,8 @@ struct EdgeToolbarView: View {
         let movable = selected.map { !handoff.targets(for: $0).isEmpty } ?? false
         switch selected?.displayState {
         case nil: return "↑↓ choose · return opens · esc closes"
-        case .done: return movable ? "return opens · E seen · N note · C move" : "return opens · E seen · N note · S snooze"
-        default: return movable ? "return opens · N note · S snooze · C move" : "return opens · N note · S snooze · esc"
+        case .done: return movable ? "return opens · E seen · N note · P pin · C move" : "return opens · E seen · N note · P pin · S snooze"
+        default: return movable ? "return opens · N note · P pin · S snooze · C move" : "return opens · N note · P pin · S snooze"
         }
     }
 
@@ -970,6 +1014,13 @@ struct EdgeToolbarView: View {
         return parts.isEmpty ? (agents.count == 1 ? "1 agent" : "\(agents.count) agents") : parts.joined(separator: " · ")
     }
 
+    /// Under Pinned, the rest of what's waiting on you gets a name of its own.
+    private func waitingTitle(_ rows: [Agent]) -> String {
+        let asks = rows.contains { $0.displayState == .needsYou }
+        let done = rows.contains { $0.displayState == .done }
+        return asks && done ? "Needs you & finished" : asks ? "Needs you" : "Finished"
+    }
+
     private func isWaiting(_ agent: Agent) -> Bool {
         agent.displayState == .needsYou || agent.displayState == .done
     }
@@ -990,9 +1041,13 @@ struct SectionLabel: View {
     let title: String
     let expanded: Bool
     let onLeft: Bool
+    var symbol: String?
 
     var body: some View {
-        Text(title)
+        HStack(spacing: 4) {
+            if let symbol { Image(systemName: symbol).font(.system(size: 9, weight: .semibold)) }
+            Text(title)
+        }
             .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(StripPalette.tertiary)
             .padding(.leading, onLeft ? EdgeMetrics.compactWidth + 16 : 16)
@@ -1021,6 +1076,7 @@ struct EdgeRow: View {
     var onEditNote: (() -> Void)?
     var onFinishNote: ((Bool) -> Void)?
     var onSnooze: (() -> Void)?
+    var onPin: (() -> Void)?
     /// Continues the chat in another Claude profile; nil when there's nowhere to move it.
     var onHandoff: (() -> Void)?
     var handoffHelp = ""
@@ -1155,6 +1211,10 @@ struct EdgeRow: View {
                 if let onHandoff {
                     CircleButton(symbol: "arrow.triangle.swap", action: onHandoff).help(handoffHelp)
                 }
+                if let onPin {
+                    CircleButton(symbol: agent?.isPinned == true ? "pin.slash" : "pin", action: onPin)
+                        .help(agent?.isPinned == true ? "Unpin" : "Pin: always list it here")
+                }
                 if let onSnooze {
                     CircleButton(symbol: "moon.zzz", action: onSnooze).help("Snooze")
                 }
@@ -1170,7 +1230,7 @@ struct EdgeRow: View {
         } else if let waited {
             Text(waited)
                 .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                .foregroundStyle(state == .needsYou ? StripPalette.emberInk : StripPalette.tertiary)
+                .foregroundStyle(state == .needsYou ? StripPalette.emberInk : state == .done ? StripPalette.doneInk : StripPalette.tertiary)
                 .transition(.opacity)
         }
     }
@@ -1270,7 +1330,7 @@ struct TallyMark: View {
         case .needsYou:
             LayerGlyph(kind: .bar(breathing: false), color: NSColor(StripPalette.ember)).frame(width: 12, height: 3)
         case .done:
-            LayerGlyph(kind: .bar(breathing: false), color: NSColor.white.withAlphaComponent(0.9)).frame(width: 9, height: 3)
+            LayerGlyph(kind: .bar(breathing: false), color: NSColor(StripPalette.done)).frame(width: 9, height: 3)
         case .working where waiting:
             LayerGlyph(kind: .bar(breathing: false), color: NSColor.white.withAlphaComponent(0.6)).frame(width: 9, height: 3)
         case .working:
@@ -1296,7 +1356,8 @@ struct StatusTile: View {
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.32, style: .continuous)
                 .fill(state == .needsYou && symbol == nil ? StripPalette.ember.opacity(0.2)
-                                                          : Color.primary.opacity(scheme == .dark ? 0.1 : 0.06))
+                      : state == .done && symbol == nil ? StripPalette.done.opacity(scheme == .dark ? 0.22 : 0.2)
+                      : Color.primary.opacity(scheme == .dark ? 0.1 : 0.06))
             glyph
         }
         .frame(width: size, height: size)
@@ -1317,7 +1378,8 @@ struct StatusTile: View {
                 LayerGlyph(kind: .spinner, color: NSColor(ink))
                     .frame(width: size * 0.5, height: size * 0.5)
             case .done:
-                Image(systemName: "checkmark").font(.system(size: size * 0.42, weight: .bold)).foregroundStyle(ink)
+                Image(systemName: "checkmark").font(.system(size: size * 0.42, weight: .bold))
+                    .foregroundStyle(scheme == .dark ? StripPalette.done : StripPalette.doneInk)
             case .marked:
                 Image(systemName: "bookmark").font(.system(size: size * 0.42, weight: .semibold)).foregroundStyle(ink)
             case .idle:

@@ -35,7 +35,8 @@ enum AgentState: String, Codable {
     var color: Color {
         switch self {
         case .needsYou: Color(red: 1.0, green: 0.54, blue: 0.24)
-        case .working, .done, .marked: Color.primary.opacity(0.6)
+        case .done: Color(red: 0.13, green: 0.66, blue: 0.36)
+        case .working, .marked: Color.primary.opacity(0.6)
         case .idle: Color.gray.opacity(0.55)
         }
     }
@@ -94,6 +95,18 @@ struct Agent: Identifiable, Equatable {
     /// Its turn ended, but it left work running that will wake it (a CI watch, a subagent, another
     /// chat it handed work to), so it's still in progress rather than finished.
     var waits: [Wait] = []
+    /// When you pinned it. Pinned chats stay listed, in their own section, whatever their state.
+    var pinnedAt: Date?
+    var isPinned: Bool { pinnedAt != nil }
+    /// One chat in one Claude app: the app plus its id for the chat. The id stays the same when the
+    /// app carries the chat on in a new session, so a pin follows it there. A chat shared between
+    /// two profiles has the same id in both, but each app's copy goes its own way, so the app is
+    /// part of it. Without both, the agent's own id.
+    var chatKey: String {
+        guard let chat = appSessionID, let app = hostApp?.bundlePath else { return id }
+        return app + "#" + chat
+    }
+    var pinKey: String { chatKey }
 
     var firstSeen = Date()
     var lastChange = Date()
@@ -154,8 +167,12 @@ struct Agent: Identifiable, Equatable {
 
     /// The first line of a message as plain text: agents write Markdown, the strip shows words.
     static func firstLine(_ s: String) -> String {
+        // A code fence ("```" or "```swift") isn't a line of text; the one after it is.
         let line = s.split(whereSeparator: \.isNewline)
-            .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.map(String.init) ?? s
+            .first {
+                let trimmed = $0.trimmingCharacters(in: .whitespaces)
+                return !trimmed.isEmpty && !trimmed.hasPrefix("```") && !trimmed.hasPrefix("~~~")
+            }.map(String.init) ?? s
         return line
             .replacingOccurrences(of: #"^\s*(#{1,6}\s+|[-*+]\s+|>\s*|\d+[.)]\s+)"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"\*\*|__|`"#, with: "", options: .regularExpression)

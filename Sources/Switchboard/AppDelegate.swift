@@ -335,6 +335,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         notifyDone.state = Notifier.notifyDone ? .on : .off
         menu.addItem(notifyDone)
         menu.addItem(remindMenu())
+        let unseen = item("Show Claude chats you haven't opened", #selector(toggleUnseen), key: "")
+        unseen.state = AgentStore.showUnseen ? .on : .off
+        unseen.toolTip = "Finished Claude chats from the last day that you haven't opened, even ones Switchboard "
+            + "didn't hear about (it wasn't running). They leave once you open them in Claude."
+        menu.addItem(unseen)
         if phone.isInstalled {
             let mirror = item("Mirror to the Switchboard iPhone app", #selector(togglePhone), key: "")
             mirror.state = PhoneLink.enabled ? .on : .off
@@ -462,6 +467,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleNotifyNeedsYou() { Notifier.notifyNeedsYou.toggle() }
     @objc private func togglePhone() { phone.setEnabled(!PhoneLink.enabled) }
+    @objc private func toggleUnseen() { AgentStore.showUnseen.toggle() }
     @objc private func toggleNotifyDone() { Notifier.notifyDone.toggle() }
 
     @objc private func toggleOpenAtLogin() {
