@@ -1,3 +1,9 @@
+
+
+https://github.com/user-attachments/assets/ecf7cee7-8303-49f5-bc75-711806a0a758
+
+
+
 # Switchboard
 
 A Mac app that tells you which coding agents are waiting on you: Claude Code (including chats in the Claude desktop app, across every profile), Codex (CLI and desktop app), and other agents that support hooks. It lives as a thin strip on the edge of your screen, and on your iPhone.
