@@ -45,6 +45,27 @@ final class UnseenTests: XCTestCase {
         XCTAssertEqual(head.scheduledTask, "t1")
     }
 
+    func testOnlyAFinishedTurnCountsNotAnyActivity() {
+        func head(edge: Double?, sent: Double?, activity: Double = 100) -> UnreadWatcher.ChatHead {
+            UnreadWatcher.ChatHead(sessionID: "a", title: nil, cwd: "/", archived: false,
+                                   lastActivity: t0.addingTimeInterval(activity), lastFocused: nil, scheduledTask: nil,
+                                   lastTurnEdge: edge.map { t0.addingTimeInterval($0) }, lastUserMessage: sent.map { t0.addingTimeInterval($0) })
+        }
+        // Finished 25 seconds after your message.
+        XCTAssertEqual(head(edge: 25, sent: 0).finishedAt, t0.addingTimeInterval(25))
+        // The turn just started (edge and message together): still working.
+        XCTAssertNil(head(edge: 0, sent: 0).finishedAt)
+        // You've sent something since the last turn ended: working on it.
+        XCTAssertNil(head(edge: 0, sent: 60).finishedAt)
+        // Older app versions: activity is all there is.
+        XCTAssertEqual(head(edge: nil, sent: nil).finishedAt, t0.addingTimeInterval(100))
+    }
+
+    func testReadsAProcesssArgumentsFromTheKernel() {
+        XCTAssertEqual(UnreadWatcher.arguments(of: getpid()), CommandLine.arguments)
+        XCTAssertNil(UnreadWatcher.arguments(of: -1))
+    }
+
     func testAChatFoundUnseenStaysUntilSeenThenGoes() {
         // Never reported through hooks: its last change stands in for quiet time.
         var agent = Agent(id: "session:abc", kind: .claude, cwd: "/tmp")

@@ -10,6 +10,9 @@ final class HotkeyMonitor {
     private var optionDownAt: TimeInterval = 0
     private var lastTapAt: TimeInterval = 0
     private var hotKeyRef: EventHotKeyRef?
+    private var noteHotKeyRef: EventHotKeyRef?
+    /// ⌃⌥N: a new note, from anywhere.
+    var onNewNote: (() -> Void)?
     private var handlerRef: EventHandlerRef?
     private var trustTimer: Timer?
 
@@ -98,14 +101,23 @@ final class HotkeyMonitor {
     private func registerFallbackHotKey() {
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         let context = Unmanaged.passUnretained(self).toOpaque()
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, userData in
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, userData in
             guard let userData else { return noErr }
+            var pressed = EventHotKeyID()
+            if let event {
+                GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                                  nil, MemoryLayout<EventHotKeyID>.size, nil, &pressed)
+            }
             let monitor = Unmanaged<HotkeyMonitor>.fromOpaque(userData).takeUnretainedValue()
-            DispatchQueue.main.async { MainActor.assumeIsolated { monitor.action() } }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { pressed.id == 2 ? monitor.onNewNote?() : monitor.action() }
+            }
             return noErr
         }, 1, &spec, context, &handlerRef)
-        let id = EventHotKeyID(signature: OSType(0x5357_4244), id: 1) // 'SWBD'
-        RegisterEventHotKey(UInt32(kVK_Space), UInt32(controlKey | optionKey), id,
+        let signature = OSType(0x5357_4244) // 'SWBD'
+        RegisterEventHotKey(UInt32(kVK_Space), UInt32(controlKey | optionKey), EventHotKeyID(signature: signature, id: 1),
                             GetApplicationEventTarget(), 0, &hotKeyRef)
+        RegisterEventHotKey(UInt32(kVK_ANSI_N), UInt32(controlKey | optionKey), EventHotKeyID(signature: signature, id: 2),
+                            GetApplicationEventTarget(), 0, &noteHotKeyRef)
     }
 }

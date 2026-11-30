@@ -8,6 +8,10 @@ enum Theme {
         ? UIColor(red: 1.0, green: 0.62, blue: 0.36, alpha: 1)
         : UIColor(red: 0.80, green: 0.36, blue: 0.08, alpha: 1) })
     static let accent = emberText
+    /// Marked unread: softer than finished, more than idle.
+    static let unread = Color(UIColor { $0.userInterfaceStyle == .dark
+        ? UIColor(red: 0.95, green: 0.42, blue: 0.42, alpha: 1)
+        : UIColor(red: 0.74, green: 0.20, blue: 0.22, alpha: 1) })
     /// Finished, waiting on your next prompt.
     static let done = Color(UIColor { $0.userInterfaceStyle == .dark
         ? UIColor(red: 0.30, green: 0.84, blue: 0.52, alpha: 1)
@@ -23,7 +27,8 @@ struct StateGlyph: View {
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
                 .fill(agent.state == "needsYou" ? Theme.ember.opacity(0.18)
-                      : agent.state == "done" ? Theme.done.opacity(0.16) : Color(.tertiarySystemFill))
+                      : agent.state == "done" ? Theme.done.opacity(0.16)
+                      : agent.state == "marked" ? Theme.unread.opacity(0.12) : Color(.tertiarySystemFill))
             glyph
         }
         .frame(width: size, height: size)
@@ -42,7 +47,7 @@ struct StateGlyph: View {
         case "working":
             ProgressView().controlSize(.small).tint(.secondary)
         case "marked":
-            symbol("bookmark.fill")
+            symbol("bookmark.fill", color: Theme.unread.opacity(0.85))
         default:
             symbol("moon").opacity(0.6)
         }

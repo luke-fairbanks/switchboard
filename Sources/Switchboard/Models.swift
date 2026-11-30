@@ -36,7 +36,8 @@ enum AgentState: String, Codable {
         switch self {
         case .needsYou: Color(red: 1.0, green: 0.54, blue: 0.24)
         case .done: Color(red: 0.13, green: 0.66, blue: 0.36)
-        case .working, .marked: Color.primary.opacity(0.6)
+        case .marked: Color(red: 0.80, green: 0.25, blue: 0.26)
+        case .working: Color.primary.opacity(0.6)
         case .idle: Color.gray.opacity(0.55)
         }
     }

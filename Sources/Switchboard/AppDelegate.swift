@@ -129,6 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let server = HookServer()
     private let notifier = Notifier()
     private let phone = PhoneLink()
+    private lazy var notes = NotesWindowController()
     private var inbox: InboxWindowController!
     private var toolbar: EdgeToolbarController!
     private var hotkey: HotkeyMonitor!
@@ -183,6 +184,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Double-tap ⌥ (or ⌃⌥Space) opens the strip for the keyboard.
         hotkey = HotkeyMonitor { [weak self] in self?.toolbar.toggleKeyboard() }
+        hotkey.onNewNote = { [weak self] in self?.notes.show(newNote: true) }
+        toolbar.openNotes = { [weak self] in self?.notes.show() }
         hotkey.start()
 
         store.start()
@@ -217,6 +220,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             store.debugAge(id, by: args["seconds"] as? Double ?? 600)
         case "keyboard":
             toolbar.toggleKeyboard()
+        case "notes":
+            notes.show()
         case "snooze":
             guard let id else { return false }
             store.snooze(id, until: Date().addingTimeInterval((args["seconds"] as? Double) ?? 3600))
@@ -315,6 +320,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(.separator())
         }
         menu.addItem(item("Open Inbox", #selector(openInbox), key: ""))
+        menu.addItem(item("Notes  (⌃⌥N for a new one)", #selector(openNotes), key: ""))
         menu.addItem(item("Open strip  (double-tap ⌥ or ⌃⌥Space)", #selector(openStrip), key: ""))
         menu.addItem(.separator())
         let toolbarItem = item("Show edge toolbar", #selector(toggleToolbar), key: "")
@@ -452,6 +458,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openInbox() { inbox.show() }
+    @objc private func openNotes() { notes.show() }
     @objc private func openChats() { inbox.showChats() }
     @objc private func clearFinished() { store.clearAllFinished() }
     @objc private func openStrip() { toolbar.toggleKeyboard() }

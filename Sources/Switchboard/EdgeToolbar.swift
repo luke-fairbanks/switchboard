@@ -205,6 +205,8 @@ final class EdgeToolbarController {
     private let onSelect: (String) -> Void
     private let menu: () -> NSMenu
     private let openAll: () -> Void
+    /// Opens the Notes window.
+    var openNotes: (() -> Void)?
     /// Vertical offset from the middle of each display, set by dragging the strip's header.
     private var offsets: [CGDirectDisplayID: CGFloat] = [:]
     private var drag: (id: CGDirectDisplayID, mouseY: CGFloat, startOffset: CGFloat)?
@@ -384,6 +386,7 @@ final class EdgeToolbarController {
         let view = EdgeToolbarView(store: store, handoff: handoff, model: model, onSelect: onSelect,
                                    onMenu: { [weak self] in self?.showMenu() },
                                    onMore: openAll,
+                                   onNotes: { [weak self] in self?.openNotes?() },
                                    onEditNote: { [weak self] agentID in self?.beginNote(agentID, display: id) },
                                    onFinishNote: { [weak self] save in self?.endNote(display: id, save: save) },
                                    onSnooze: { [weak self] agentID in self?.showSnoozeMenu(agentID, display: id) },
@@ -780,6 +783,9 @@ enum StripPalette {
     /// Finished, waiting on your next prompt: green, so it stands apart from "needs you".
     static let done = Color(red: 0.24, green: 0.80, blue: 0.48)       // marks on the dark tab
     static let doneInk = Color(red: 0.10, green: 0.56, blue: 0.30)    // accent on light glass
+    /// Marked unread: a softer red, above idle and working but below finished and "needs you".
+    static let unread = Color(red: 0.86, green: 0.30, blue: 0.30)
+    static let unreadInk = Color(red: 0.74, green: 0.20, blue: 0.22)
     static let ink = Color(red: 0.11, green: 0.11, blue: 0.13)
     static let ink2 = Color(red: 0.24, green: 0.24, blue: 0.27)
     static let secondary = Color(red: 0.38, green: 0.38, blue: 0.42)
@@ -794,12 +800,14 @@ struct EdgeToolbarView: View {
     let onSelect: (String) -> Void
     let onMenu: () -> Void
     let onMore: () -> Void
+    let onNotes: () -> Void
     let onEditNote: (String) -> Void
     let onFinishNote: (Bool) -> Void
     let onSnooze: (String) -> Void
     let onHandoff: (String) -> Void
     @State private var nudgeOffset: CGFloat = 0
     @State private var menuHover = false
+    @State private var notesHover = false
 
     private var expanded: Bool { model.expanded }
     private var layout: StripLayout { StripLayout(store: store, maxRows: model.maxRows) }
@@ -956,6 +964,18 @@ struct EdgeToolbarView: View {
             }
             .lineLimit(1)
             .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: onNotes) {
+                Image(systemName: "note.text")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(notesHover ? StripPalette.ink : StripPalette.secondary)
+                    .frame(width: 26, height: 26)
+                    .background(Circle().fill(Color.black.opacity(notesHover ? 0.07 : 0)))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .onHover { notesHover = $0 }
+            .animation(.easeOut(duration: 0.12), value: notesHover)
+            .help("Notes (⌃⌥N for a new one)")
             Button(action: onMenu) {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 12, weight: .bold))
@@ -1357,6 +1377,7 @@ struct StatusTile: View {
             RoundedRectangle(cornerRadius: size * 0.32, style: .continuous)
                 .fill(state == .needsYou && symbol == nil ? StripPalette.ember.opacity(0.2)
                       : state == .done && symbol == nil ? StripPalette.done.opacity(scheme == .dark ? 0.22 : 0.2)
+                      : state == .marked && symbol == nil ? StripPalette.unread.opacity(scheme == .dark ? 0.16 : 0.12)
                       : Color.primary.opacity(scheme == .dark ? 0.1 : 0.06))
             glyph
         }
@@ -1381,7 +1402,8 @@ struct StatusTile: View {
                 Image(systemName: "checkmark").font(.system(size: size * 0.42, weight: .bold))
                     .foregroundStyle(scheme == .dark ? StripPalette.done : StripPalette.doneInk)
             case .marked:
-                Image(systemName: "bookmark").font(.system(size: size * 0.42, weight: .semibold)).foregroundStyle(ink)
+                Image(systemName: "bookmark.fill").font(.system(size: size * 0.4, weight: .semibold))
+                    .foregroundStyle((scheme == .dark ? StripPalette.unread : StripPalette.unreadInk).opacity(0.85))
             case .idle:
                 Image(systemName: "moon").font(.system(size: size * 0.42, weight: .semibold)).foregroundStyle(ink.opacity(0.55))
             }

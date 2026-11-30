@@ -527,7 +527,7 @@ final class AgentStore: ObservableObject {
                     guard let self, self.byID[id]?.lastHookAt == stop else { return }
                     let waits = found.filter { self.stillRunning($0, at: Date()) }
                     if waits.isEmpty {
-                        if self.byID[id]?.state != .done { self.setState(id, .done, at: stoppedAt) }
+                        if self.byID[id]?.state != .done { self.finishUnlessWatched(id, at: stoppedAt) }
                     } else {
                         self.byID[id]?.waits = waits
                         self.log("waiting on \(waits.count): \(waits[0].label.prefix(60))")
@@ -538,6 +538,46 @@ final class AgentStore: ObservableObject {
                 }
             }
         }
+    }
+
+    /// A turn that ends while you're watching it (its chat open in the app in front, and you at the
+    /// Mac) is already seen: it doesn't wait on the strip or notify.
+    private func finishUnlessWatched(_ id: String, at date: Date) {
+        guard let agent = byID[id], let host = agent.hostApp, host.isClaudeDesktop, let chat = agent.appSessionID,
+              Self.isFrontmost(host), Self.userIsAtTheMac() else {
+            setState(id, .done, at: date)
+            return
+        }
+        let apps = claudeApps
+        pollQueue.async { [weak self] in
+            let open = apps.isOpenChat(chat, in: host)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.byID[id]?.lastHookAt == agent.lastHookAt else { return }
+                    guard open else {
+                        self.setState(id, .done, at: date)
+                        return
+                    }
+                    self.byID[id]?.state = .idle
+                    self.byID[id]?.lastChange = date
+                    self.log("watched it finish: \(id.dropFirst("session:".count).prefix(8))")
+                    self.publish()
+                    self.scheduleSave()
+                }
+            }
+        }
+    }
+
+    private static func isFrontmost(_ host: HostApp) -> Bool {
+        guard let front = NSWorkspace.shared.frontmostApplication?.bundleURL else { return false }
+        return front.standardizedFileURL.path == URL(fileURLWithPath: host.bundlePath).standardizedFileURL.path
+    }
+
+    /// Used the keyboard or pointer in the last two minutes, and the screen isn't locked.
+    private static func userIsAtTheMac() -> Bool {
+        let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+        let locked = (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
+        return idle < 120 && !locked
     }
 
     /// Whether a wait still holds: it isn't past its time, and a chat it handed work to is still at
@@ -643,7 +683,14 @@ final class AgentStore: ObservableObject {
         var added = false
         for chat in chats {
             let id = "session:\(chat.sessionID)"
-            guard byID[id] == nil else { continue }
+            if let known = byID[id] {
+                // Its app may not have been known when it was first listed.
+                if known.hostApp == nil, let host = chat.host {
+                    byID[id]?.hostApp = host
+                    added = true
+                }
+                continue
+            }
             if let dismissed = dismissedUnseen[chat.sessionID], dismissed >= chat.lastActivity { continue }
             var agent = Agent(id: id, kind: .claude, cwd: chat.cwd)
             agent.sessionID = chat.sessionID
@@ -657,6 +704,16 @@ final class AgentStore: ObservableObject {
             byID[id] = agent
             if agent.transcriptPath != nil { loadLastMessage(id, thenNotify: false) }
             log("unseen in Claude: \(chat.sessionID.prefix(8)) \(chat.title?.prefix(40) ?? "")")
+            added = true
+        }
+        // Ones this list put here that it no longer shows (you've opened them, or they never really
+        // finished) are seen. Chats Switchboard heard from itself aren't its to clear.
+        let current = Set(chats.map(\.sessionID))
+        let cutoff = Date().addingTimeInterval(-Self.unseenWindow)
+        for (id, agent) in byID where agent.kind == .claude && agent.lastHookAt == nil && agent.state == .done
+            && agent.lastChange > cutoff && !current.contains(agent.sessionID ?? "") {
+            byID[id]?.state = .idle
+            log("no longer unseen in Claude: \(id.dropFirst("session:".count).prefix(8))")
             added = true
         }
         if added {
@@ -835,22 +892,24 @@ final class AgentStore: ObservableObject {
         selectedID = list[max(0, min(list.count - 1, current + delta))].id
     }
 
-    private var prefetched: Set<String> = []
+    /// When each chat's id was last looked up: tried again while it's missing, at most every 30 seconds.
+    private var prefetched: [String: Date] = [:]
 
     /// Finds the Claude app's id for a chat in the background, so a click can open it right away.
+    /// Tried again while it's still missing (the app may not have listed the chat yet, or a chat
+    /// that left the strip comes back).
     private func prefetchAppSession(_ id: String, session: String) {
-        guard prefetched.insert(id).inserted else { return }
+        if let last = prefetched[id], Date().timeIntervalSince(last) < 30 { return }
+        prefetched[id] = Date()
         let apps = claudeApps
         pollQueue.async { [weak self] in
-            guard let localID = apps.localID(forSession: session) else {
-                DispatchQueue.main.async { MainActor.assumeIsolated { _ = self?.prefetched.remove(id) } }
-                return
-            }
+            guard let localID = apps.localID(forSession: session) else { return }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, self.byID[id]?.appSessionID == nil else { return }
                     self.byID[id]?.appSessionID = localID
                     self.publish()
+                    self.scheduleSave()
                 }
             }
         }
@@ -881,6 +940,25 @@ final class AgentStore: ObservableObject {
     func open(_ id: String) {
         guard let agent = byID[id] else { return }
         guard let host = agent.hostApp else {
+            // A Claude chat found in an app's list rather than through hooks: open it in whichever
+            // running app lists it.
+            if agent.kind == .claude, let chat = agent.appSessionID {
+                let apps = claudeApps
+                pollQueue.async { [weak self] in
+                    let host = apps.host(forChat: chat)
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let host else {
+                                self?.showToast("Open Claude, then try again: it isn't running.")
+                                return
+                            }
+                            self?.byID[id]?.hostApp = host
+                            host.open(chat: chat)
+                        }
+                    }
+                }
+                return
+            }
             showToast("Switch to the terminal this agent is running in.")
             return
         }

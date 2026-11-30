@@ -61,7 +61,7 @@ final class Handoff: ObservableObject {
             let transcripts = ChatMirror.transcripts()
             if enabled { _ = mirror.pass(profiles, transcripts: transcripts) }
             let previous = mirror.previousAccountChats(transcripts: transcripts)
-            let hosts = UnreadWatcher.runningHosts()
+            let hosts = UnreadWatcher.runningHosts().hosts
             var pending: [String: Int] = [:]
             var copies: [String: Int] = [:]
             for profile in profiles {
@@ -153,7 +153,7 @@ final class Handoff: ObservableObject {
     /// Opens a chat in its own profile's app, starting the app if it isn't open.
     func open(_ chat: ClaudeChat) {
         queue.async { [weak self] in
-            let running = UnreadWatcher.runningHosts()[chat.profile.path]
+            let running = UnreadWatcher.runningHosts().hosts[chat.profile.path]
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     if let running { running.open(chat: chat.localID) }
@@ -204,7 +204,7 @@ final class Handoff: ObservableObject {
                 failure = "Couldn't find it in \(source.name)'s chat list."
             }
             let localID = file?.deletingPathExtension().lastPathComponent
-            let running = UnreadWatcher.runningHosts()[target.path]
+            let running = UnreadWatcher.runningHosts().hosts[target.path]
             let launched = running.flatMap { NSRunningApplication(processIdentifier: $0.pid)?.launchDate }
             let loaded = localID.map { mirror.isLoaded(target.chatFile($0), appLaunched: launched) } ?? false
             let stale = running.map { Self.processes(for: session, in: $0) } ?? []
@@ -319,7 +319,7 @@ final class Handoff: ObservableObject {
     func bringOver(_ previous: PreviousChats) {
         guard let profile = previous.profile, !previous.files.isEmpty else { return }
         let chats = previous.files.count == 1 ? "1 chat" : "\(previous.files.count) chats"
-        let running = UnreadWatcher.runningHosts()[profile.path]
+        let running = UnreadWatcher.runningHosts().hosts[profile.path]
         var details = "Each keeps its whole conversation and continues on the account \(profile.name) is signed in to now. "
             + "Connectors, scheduled tasks and published artifacts stay with the old account. "
             + "Nothing is removed from the old account's list."
@@ -350,7 +350,7 @@ final class Handoff: ObservableObject {
 
     /// Restarts a profile's app so it lists the chats copied in since it started.
     func showPending(in profile: ClaudeProfile) {
-        guard let running = UnreadWatcher.runningHosts()[profile.path] else {
+        guard let running = UnreadWatcher.runningHosts().hosts[profile.path] else {
             launch(profile, thenOpen: nil, agentID: nil)
             return
         }
@@ -362,7 +362,7 @@ final class Handoff: ObservableObject {
     func removeCopies(from profile: ClaudeProfile) {
         let count = copies[profile.path] ?? 0
         guard count > 0 else { return }
-        let running = UnreadWatcher.runningHosts()[profile.path]
+        let running = UnreadWatcher.runningHosts().hosts[profile.path]
         let chats = count == 1 ? "1 shared chat" : "\(count) shared chats"
         var details = "Only \(profile.name)'s list changes: the chats stay in the apps they came from, "
             + "and no conversation is deleted."

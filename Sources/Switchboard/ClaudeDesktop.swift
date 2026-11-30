@@ -122,6 +122,19 @@ final class UnreadWatcher {
         var lastFocused: Date?
         /// Set on runs of a scheduled task.
         var scheduledTask: String?
+        /// When a turn last started or ended, and when you last sent a message.
+        var lastTurnEdge: Date? = nil
+        var lastUserMessage: Date? = nil
+
+        /// When its latest turn finished, if it has finished since your last message. Activity alone
+        /// isn't enough: the app touches it when you send a message, while the agent works, and on
+        /// chats nobody has used in days. A turn edge a moment after your message is the turn ending;
+        /// one at the same moment is it starting. Older app versions only have the activity time.
+        var finishedAt: Date? {
+            guard let edge = lastTurnEdge else { return lastActivity }
+            guard let sent = lastUserMessage else { return edge }
+            return edge > sent.addingTimeInterval(1) ? edge : nil
+        }
     }
 
     private var heads: [String: (modified: Date, head: ChatHead)] = [:]
@@ -153,7 +166,7 @@ final class UnreadWatcher {
                     head = read
                 }
                 if let seen = head.lastFocused { focused[head.sessionID] = max(focused[head.sessionID] ?? .distantPast, seen) }
-                guard !head.archived, let activity = head.lastActivity, activity > cutoff else { continue }
+                guard !head.archived, let activity = head.finishedAt, activity > cutoff else { continue }
                 chats.append((head, UnseenChat(sessionID: head.sessionID, localID: file.deletingPathExtension().lastPathComponent,
                                                title: head.title, cwd: head.cwd, host: host, lastActivity: activity)))
             }
@@ -186,18 +199,21 @@ final class UnreadWatcher {
         func date(_ key: String) -> Date? { (obj[key] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) } }
         return ChatHead(sessionID: session, title: obj["title"] as? String, cwd: obj["cwd"] as? String ?? NSHomeDirectory(),
                         archived: obj["isArchived"] as? Bool ?? false, lastActivity: date("lastActivityAt"),
-                        lastFocused: date("lastFocusedAt"), scheduledTask: obj["scheduledTaskId"] as? String)
+                        lastFocused: date("lastFocusedAt"), scheduledTask: obj["scheduledTaskId"] as? String,
+                        lastTurnEdge: date("lastTurnEdgeAt"), lastUserMessage: date("latestUserFrameAt"))
     }
 
     // MARK: Opening a chat
 
     private var localIDs: [String: String] = [:]   // Claude Code session id → app chat id
     private var chatFiles: [String: [URL]] = [:]    // app chat id → its session file in each profile listing it
-    private var indexed: Set<String> = []          // session files already read
+    /// Session files already read, with their modification date then. The app points a chat's file
+    /// at a new session when it carries the chat on there, so a changed file is read again.
+    private var indexed: [String: Date] = [:]
 
     /// The app's id for a chat ("local_…"), from each profile's session files. The Claude Code session
     /// id that hooks report sits near the start of each file, so only the first few KB are read, and
-    /// each file only once.
+    /// only when the file has changed since.
     func localID(forSession sessionID: String) -> String? {
         if let known = localIDs[sessionID] { return known }
         reindex()
@@ -217,17 +233,18 @@ final class UnreadWatcher {
             let root = dir.appendingPathComponent("claude-code-sessions")
             for account in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] {
                 for workspace in (try? fm.contentsOfDirectory(at: account, includingPropertiesForKeys: nil)) ?? [] {
-                    for file in (try? fm.contentsOfDirectory(at: workspace, includingPropertiesForKeys: nil)) ?? []
-                    where file.lastPathComponent.hasPrefix("local_") && file.pathExtension == "json"
-                        && !indexed.contains(file.path) {
+                    for file in (try? fm.contentsOfDirectory(at: workspace, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+                    where file.lastPathComponent.hasPrefix("local_") && file.pathExtension == "json" {
+                        let modified = Self.modified(file)
+                        guard indexed[file.path] != modified else { continue }
                         // The app rewrites a busy chat's file many times a second, so a read can land
                         // on a half-written file: try a few times, and if it still fails, try again on
                         // the next lookup instead of skipping the file for good.
                         guard let session = Self.sessionID(in: file, marker: marker) else { continue }
                         let chat = file.deletingPathExtension().lastPathComponent
                         localIDs[session] = chat
-                        chatFiles[chat, default: []].append(file)
-                        indexed.insert(file.path)
+                        if !(chatFiles[chat]?.contains(file) ?? false) { chatFiles[chat, default: []].append(file) }
+                        indexed[file.path] = modified
                     }
                 }
             }
@@ -343,27 +360,94 @@ final class UnreadWatcher {
         let pids = NSWorkspace.shared.runningApplications
             .filter { $0.bundleIdentifier == "com.anthropic.claudefordesktop" }
             .map(\.processIdentifier).sorted()
-        if pids != hostCache.pids { hostCache = (pids, Self.runningHosts()) }
-        return hostCache.hosts
+        guard pids != hostCache.pids else { return hostCache.hosts }
+        let (hosts, complete) = Self.runningHosts()
+        // An app whose arguments couldn't be read (it's still starting) is tried again next time.
+        hostCache = (complete ? pids : [], hosts)
+        return hosts
+    }
+
+    /// Whether a chat is the one open in its app: the one you focused there most recently.
+    func isOpenChat(_ localID: String, in host: HostApp) -> Bool {
+        let hosts = cachedHosts()
+        guard let dir = hosts.first(where: { $0.value.bundlePath == host.bundlePath })?.key,
+              let profile = ChatMirror.profiles(in: [URL(fileURLWithPath: dir)]).first else { return false }
+        let files = (try? FileManager.default.contentsOfDirectory(at: profile.chatsDir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        var newest: (chat: String, seen: Date)?
+        // Focusing a chat rewrites its file, so the open one changed recently.
+        for file in files where file.pathExtension == "json" && Date().timeIntervalSince(Self.modified(file)) < 86400 {
+            guard let handle = try? FileHandle(forReadingFrom: file) else { continue }
+            let head = (try? handle.read(upToCount: 4096)) ?? Data()
+            try? handle.close()
+            guard let seen = Self.focusTime(in: head), seen > newest?.seen ?? .distantPast else { continue }
+            newest = (file.deletingPathExtension().lastPathComponent, seen)
+        }
+        return newest?.chat == localID
+    }
+
+    /// The running Claude app that lists a chat, for one whose app wasn't learned from hooks. A chat
+    /// listed in two profiles opens where you last looked at it.
+    func host(forChat localID: String) -> HostApp? {
+        if chatFiles[localID] == nil { reindex() }
+        let hosts = cachedHosts()
+        var best: (host: HostApp, seen: Date)?
+        for file in chatFiles[localID] ?? [] {
+            // <data dir>/claude-code-sessions/<account>/<org>/<chat>.json
+            let dataDir = file.deletingLastPathComponent().deletingLastPathComponent()
+                .deletingLastPathComponent().deletingLastPathComponent()
+            guard let host = hosts[Self.normalized(dataDir.path)] else { continue }
+            let head = (try? FileHandle(forReadingFrom: file)).flatMap { handle in
+                defer { try? handle.close() }
+                return try? handle.read(upToCount: 4096)
+            } ?? Data()
+            let seen = Self.focusTime(in: head) ?? .distantPast
+            if seen >= best?.seen ?? .distantPast { best = (host, seen) }
+        }
+        return best?.host
     }
 
     /// Running Claude desktop copies keyed by their data directory. A copy started with
     /// --user-data-dir uses that folder; the default one uses ~/Library/Application Support/Claude.
-    static func runningHosts() -> [String: HostApp] {
+    /// `complete` is false when an app's arguments couldn't be read; that app is left out rather
+    /// than guessed (guessing put a second profile's app on the default profile's chats).
+    static func runningHosts() -> (hosts: [String: HostApp], complete: Bool) {
         var hosts: [String: HostApp] = [:]
+        var complete = true
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier == "com.anthropic.claudefordesktop" {
-            guard let bundle = app.bundleURL?.path else { continue }
-            let args = Shell.run("/bin/ps", ["-o", "args=", "-p", "\(app.processIdentifier)"], timeout: 2).output
-            var dir = support.appendingPathComponent("Claude").path
-            if let range = args.range(of: "--user-data-dir=") {
-                let rest = args[range.upperBound...]
-                let value = rest.range(of: " --").map { rest[..<$0.lowerBound] } ?? rest
-                dir = value.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'")))
+            guard let bundle = app.bundleURL?.path, let args = arguments(of: app.processIdentifier) else {
+                complete = false
+                continue
             }
+            let flag = "--user-data-dir="
+            let dir = args.first { $0.hasPrefix(flag) }.map { String($0.dropFirst(flag.count)) }
+                ?? support.appendingPathComponent("Claude").path
             hosts[normalized(dir)] = HostApp(pid: app.processIdentifier, bundlePath: bundle)
         }
-        return hosts
+        return (hosts, complete)
+    }
+
+    /// A process's command-line arguments, straight from the kernel. (`ps` can stall for seconds when
+    /// the Mac is busy, and a timed-out read looked like an app started without arguments.)
+    static func arguments(of pid: pid_t) -> [String]? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0 else { return nil }
+        // The argument count, the executable's path, padding, then the arguments, each ending in a NUL.
+        let argc = Int(buffer.withUnsafeBytes { $0.load(as: Int32.self) })
+        var i = MemoryLayout<Int32>.size
+        while i < size, buffer[i] != 0 { i += 1 }
+        while i < size, buffer[i] == 0 { i += 1 }
+        var args: [String] = []
+        while args.count < argc, i < size {
+            let start = i
+            while i < size, buffer[i] != 0 { i += 1 }
+            args.append(String(decoding: buffer[start..<i], as: UTF8.self))
+            i += 1
+        }
+        return args.count == argc ? args : nil
     }
 
     private static func normalized(_ path: String) -> String {
