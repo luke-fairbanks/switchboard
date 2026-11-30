@@ -1,6 +1,26 @@
 # Switchboard
 
-A Mac app that tells you which coding agents are waiting on you: Claude Code (including chats in the Claude desktop app, across every profile), Codex (CLI and desktop app), and other agents that support hooks.
+A Mac app that tells you which coding agents are waiting on you: Claude Code (including chats in the Claude desktop app, across every profile), Codex (CLI and desktop app), and other agents that support hooks. It lives as a thin strip on the edge of your screen, and on your iPhone.
+
+<!-- DEMO VIDEO: drag the 1–3 minute video into this README on github.com (Edit → drop the file here); GitHub turns it into a player. -->
+
+## Why it exists
+
+I run eight or more AI coding agents at once, across two Claude accounts and Codex. Each one stops when it needs an answer, a permission, or a review, and then it just sits there. The apps only tell you about the chat you're looking at, so the real bottleneck stopped being the agents and became me noticing them.
+
+Switchboard watches every agent through the hooks they already support and answers one question at a glance: **who is waiting on me, and for what?** It's built for one person's workflow (mine), and it's the app I use all day.
+
+What makes it more than a status light:
+
+- **It knows the difference between "done" and "waiting on CI".** An agent that ends its turn while a CI watch, a subagent or another chat is still running isn't finished; Switchboard reads its session log and shows it as working, with what it's waiting on, instead of pinging you early.
+- **Finished work stays until you've seen it**, even overnight, and Claude chats you haven't opened are picked up from the Claude app's own chat lists even when Switchboard missed them.
+- **One chat, two Claude accounts.** It can move a chat between Claude profiles (each signed in to its own account) with the whole conversation, which is handy when one account hits its usage limit.
+- **It follows you to your phone** through your own private iCloud database: the same list, push notifications while you're away from the Mac, and a Live Activity on the Lock Screen, with no server and nothing to turn on.
+
+Built by **Luke Fairbanks** · [LinkedIn](https://www.linkedin.com/in/luke-fairbanks/) · Time spent on each feature: [TIMELOG.md](TIMELOG.md)
+
+## Features
+
 
 - **Edge tab**: a dark tab flush to the edge of every display, with one tally mark per active agent: warm and longer when it needs you, solid when it finished, breathing while it works. It dims when nothing needs you and nudges out when something new does.
 - **Panel on hover**: the tab grows into light frosted glass. Agents that need you or finished are at the top with how long they've waited; then "Working" (with what each is doing right now) and "Marked unread". Click a chat to jump straight to it: the exact chat in the right Claude app or the exact Codex thread, on whichever desktop it's on. ✓ marks finished work as seen; finished Claude chats also clear on their own once you open them in the app. Drag anywhere on the panel to slide it along the edge.
@@ -12,7 +32,7 @@ A Mac app that tells you which coding agents are waiting on you: Claude Code (in
 - **Marked unread**: chats you mark unread in the Claude app show up here (only while the panel is open).
 - **One chat, two Claude accounts**: with two Claude profiles (say Claude and Claude Micro, each signed in to its own account), hover a Claude chat for the swap arrows, or press C: the chat opens in the other app and carries on there on that account, with the whole conversation. For a quiet chat that isn't on the strip, the settings menu (`⋯` on the panel) has "Continue a chat in Claude Micro ▸" with the latest chats from your other profile, one click each; "All chats…" there opens the Inbox's **Chats** tab, which lists every chat in every Claude profile with a search box, "Open" and "Continue in…". Handy when one account hits its usage limit. If that app is open but hasn't loaded the chat yet, it restarts first (and asks if it has chats in progress). To have every chat listed in both apps instead, turn on "Share chats between Claude profiles" in settings (off by default); "Remove N shared chats from Claude Micro…" takes the copies back out again.
 - **Switching a profile to another account**: the Claude app lists only the signed-in account's Code chats, so after you sign Claude Micro in to a new account its list starts empty. The old chats and their conversations are still on your Mac, and the settings menu offers "Bring N chats from the previous account into Claude Micro…" (once the new account has started its first Code chat). Each keeps its whole conversation and continues on the new account; connectors, scheduled tasks and published artifacts stay with the old one. Claude Micro restarts once to show them. Archived chats and chats whose conversation is gone are left out.
-- **Notes**: the note button on the strip (or ⋯ → Notes) opens your notes; ⌃⌥N starts a new one from anywhere. One Markdown file per note, titled by its first `# ` line, in the EaveSide taskboard's `notes/` folder when it exists (agents and Obsidian read the same files), otherwise `~/Documents/Notes` (`defaults write local.switchboard.app notesFolder <path>` to change it). Search, pinned notes, checklists you tick by clicking (⇧⌘L makes a line one), lists that carry on when you press Return, and styled headings, links and code. Saved as you type; files changed by an agent or another editor show up within seconds. Deleting moves a note to `notes/.trash/`.
+- **Notes**: the note button on the strip (or ⋯ → Notes) opens your notes; ⌃⌥N starts a new one from anywhere. One Markdown file per note, titled by its first `# ` line, in `~/Documents/Notes`, or any folder you point it at with `defaults write local.switchboard.app notesFolder <path>` (I point it at a folder my agents read, so they see the same notes). Search, pinned notes, checklists you tick by clicking (⇧⌘L makes a line one), lists that carry on when you press Return, and styled headings, links and code. Saved as you type; files changed by an agent or another editor show up within seconds. Deleting moves a note to `notes/.trash/`.
 - **Keyboard**: double-tap ⌥ (or ⌃⌥Space) opens the panel. ↑↓ or J/K choose, Return opens the chat, N edits a note, S snoozes, E marks finished work as seen, C continues a Claude chat in your other Claude profile, Esc closes.
 - **Inbox**: the full list, with each chat's question or permission ask, your note, and its last reply.
 - **iPhone app** (`Phone/`): the same list on your phone (needs you, finished, working, waiting on CI), each chat's question, note and last reply, and push notifications while you're away from the Mac (idle two minutes or locked). From the phone you can mark finished work as seen, snooze, and write notes. It goes through your own private iCloud database, so it works anywhere with nothing to turn on, and only while the Mac is awake: the phone says when it's asleep. Install it with `Phone/install-iphone.sh` (the iPhone paired with this Mac and unlocked); turn the mirroring off with ⋯ → "Mirror to the Switchboard iPhone app". A **Live Activity** puts the counts (needs you, finished, working) and the top three chats on the Lock Screen and in the Dynamic Island; the Mac updates it through Apple's push service while the app is closed, and starts a new one when iOS ends the last after 8 hours. That needs an APNs key from your developer account: put the `.p8` file in `~/.switchboard/` next to an `apns.json` of `{"keyID": "…", "teamID": "…", "keyFile": "AuthKey_….p8"}`. Turn it off in the app's ⋯ menu.
@@ -33,6 +53,8 @@ There's no menu-bar or Dock icon. Settings (toolbar edge, hooks, notifications, 
 ./build.sh --install  # also copies it to /Applications and launches it
 swift test            # parser tests: hook payloads, HTTP, Claude web storage, transcripts, Codex threads, chat sharing
 ```
+
+Building the iPhone app and its Mac helper (`Phone/`) needs Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen) and your own Apple developer team: change `DEVELOPMENT_TEAM` in `Phone/project.yml`, then `Phone/install-iphone.sh` builds and installs it on a paired iPhone. Without XcodeGen, `build.sh` builds the Mac app on its own.
 
 Codex asks you to trust new hooks before it runs them: open the hooks review in the Codex app, or run `/hooks` in the `codex` CLI, and trust the `switchboard-hook` entries.
 

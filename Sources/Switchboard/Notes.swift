@@ -1,8 +1,7 @@
 import Foundation
 
 /// A note: one Markdown file whose first "# " line is its title. The file is named after the title
-/// ("To do tonight" → to-do-tonight.md), the way the EaveSide taskboard named them, so agents,
-/// Obsidian and any editor read the same files.
+/// ("To do tonight" → to-do-tonight.md), so agents, Obsidian and any editor read the same files.
 struct Note: Identifiable, Equatable {
     /// The file name without ".md".
     let id: String
@@ -65,12 +64,10 @@ final class NotesStore: ObservableObject {
     @Published private(set) var pinned: Set<String>
     let folder: URL
 
-    /// The EaveSide taskboard's notes folder when it's there (agents already know to look in it),
-    /// otherwise ~/Documents/Notes. Change it with `defaults write local.switchboard.app notesFolder <path>`.
+    /// ~/Documents/Notes, or the folder set with
+    /// `defaults write local.switchboard.app notesFolder <path>` (say, a folder your agents read).
     nonisolated static var defaultFolder: URL {
         if let custom = UserDefaults.standard.string(forKey: "notesFolder") { return URL(fileURLWithPath: custom) }
-        let taskboard = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Documents/Programming/EaveSide/taskboard/notes")
-        if FileManager.default.fileExists(atPath: taskboard.path) { return taskboard }
         return URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Documents/Notes")
     }
 
@@ -165,15 +162,52 @@ final class NotesStore: ObservableObject {
         return target
     }
 
-    /// Moves the file to .trash in the same folder, like the taskboard did.
-    func trash(_ id: String) {
+    /// Moves the file to .trash in the same folder, like the taskboard did. Returns where it went,
+    /// for Undo.
+    @discardableResult
+    func trash(_ id: String) -> URL? {
         let trash = folder.appendingPathComponent(".trash")
         try? FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
-        try? FileManager.default.moveItem(at: file(id), to: trash.appendingPathComponent("\(id)-\(stamp).md"))
+        let target = trash.appendingPathComponent("\(id)-\(stamp).md")
+        let moved = (try? FileManager.default.moveItem(at: file(id), to: target)) != nil
         notes.removeAll { $0.id == id }
         stamps.removeValue(forKey: id)
         if pinned.remove(id) != nil { savePins() }
+        return moved ? target : nil
+    }
+
+    /// Puts a trashed note back. Returns its id (a new one if its name was taken meanwhile).
+    @discardableResult
+    func restore(_ trashed: URL, as id: String) -> String? {
+        let target = freeID(id)
+        guard (try? FileManager.default.moveItem(at: trashed, to: file(target))) != nil else { return nil }
+        reload()
+        return target
+    }
+
+    /// A note left with nothing in it isn't kept.
+    func discardIfEmpty(_ id: String) -> Bool {
+        guard let note = note(id), note.title.trimmingCharacters(in: .whitespaces).isEmpty,
+              note.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        try? FileManager.default.removeItem(at: file(id))
+        notes.removeAll { $0.id == id }
+        stamps.removeValue(forKey: id)
+        if pinned.remove(id) != nil { savePins() }
+        return true
+    }
+
+    /// A note written without a title takes its first line as one (when that line is plain text).
+    func titleFromFirstLine(_ id: String) {
+        guard var note = note(id), note.title.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        var lines = note.body.components(separatedBy: "\n")
+        guard let first = lines.firstIndex(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) else { return }
+        let line = lines[first].trimmingCharacters(in: .whitespaces)
+        guard line.range(of: #"^([-*+] |\d+[.)] |>)"#, options: .regularExpression) == nil else { return }
+        note.title = String(line.replacingOccurrences(of: #"^#+\s*"#, with: "", options: .regularExpression).prefix(80))
+        lines.remove(at: first)
+        note.body = lines.joined(separator: "\n").replacingOccurrences(of: #"^\s*\n"#, with: "", options: .regularExpression)
+        save(note)
     }
 
     func togglePin(_ id: String) {

@@ -222,6 +222,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             toolbar.toggleKeyboard()
         case "notes":
             notes.show()
+            if let look = args["appearance"] as? String {
+                notes.window.appearance = look == "system" ? nil : NSAppearance(named: look == "dark" ? .darkAqua : .aqua)
+            }
+            if let note = args["select"] as? String { notes.ui.open(note, in: notes.store) }
         case "snooze":
             guard let id else { return false }
             store.snooze(id, until: Date().addingTimeInterval((args["seconds"] as? Double) ?? 3600))
@@ -545,6 +549,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         edit.addItem(NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
         edit.addItem(NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
         edit.addItem(NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
+        edit.addItem(.separator())
+        // Find in the open note (the Notes editor's find bar).
+        let find = NSMenuItem(title: "Find…", action: #selector(NSTextView.performFindPanelAction(_:)), keyEquivalent: "f")
+        find.tag = NSTextFinder.Action.showFindInterface.rawValue
+        edit.addItem(find)
         editItem.submenu = edit
         main.addItem(editItem)
 
