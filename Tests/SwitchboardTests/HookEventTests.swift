@@ -122,3 +122,13 @@ final class CodexBackgroundRunTests: XCTestCase {
                              agent: "claude").isCodexBackgroundRun)
     }
 }
+
+final class ScriptedRunTests: XCTestCase {
+    func testTellsOneShotRunsFromChats() {
+        XCTAssertTrue(AgentStore.isScripted(["claude", "-p", "--output-format", "json", "--no-session-persistence"]))
+        XCTAssertTrue(AgentStore.isScripted(["/usr/local/bin/claude", "--print", "hello"]))
+        // How the Claude app runs a chat.
+        XCTAssertFalse(AgentStore.isScripted(["claude", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json"]))
+        XCTAssertFalse(AgentStore.isScripted(["claude"]))
+    }
+}

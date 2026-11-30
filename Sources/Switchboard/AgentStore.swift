@@ -375,6 +375,12 @@ final class AgentStore: ObservableObject {
         let process = event.pid.flatMap(HostApp.agentProcess)
         // A process that no longer speaks for this chat (say, ending after it moved to another app).
         if let process, retired[id]?.contains(process) == true { return }
+        // A one-shot `claude -p` that a chat runs (say, in a loop) inherits that chat's entrypoint,
+        // so the hook calls it a desktop chat; its own command line says otherwise.
+        if byID[id] == nil, let process, isScriptedRun(process) {
+            log("  scripted run (claude -p), ignored")
+            return
+        }
 
         var agent = byID[id] ?? Agent(id: id, kind: AgentKind(rawValue: event.agent) ?? .other, cwd: event.cwd ?? NSHomeDirectory())
         if let kind = AgentKind(rawValue: event.agent) { agent.kind = kind }
@@ -603,6 +609,22 @@ final class AgentStore: ObservableObject {
             }
             scheduleSave()
         }
+    }
+
+    /// Whether each agent process was started with -p/--print, by process id.
+    private var scriptedRuns: [pid_t: Bool] = [:]
+
+    private func isScriptedRun(_ pid: pid_t) -> Bool {
+        if let known = scriptedRuns[pid] { return known }
+        if scriptedRuns.count > 500 { scriptedRuns.removeAll() }
+        let scripted = UnreadWatcher.arguments(of: pid).map(Self.isScripted) ?? false
+        scriptedRuns[pid] = scripted
+        return scripted
+    }
+
+    /// `claude -p …` / `claude --print …`: runs once and exits, answering a script, not you.
+    nonisolated static func isScripted(_ arguments: [String]) -> Bool {
+        arguments.dropFirst().contains { $0 == "-p" || $0 == "--print" }
     }
 
     private func refreshTitle(_ id: String) {
